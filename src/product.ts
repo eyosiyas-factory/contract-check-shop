@@ -76,7 +76,7 @@ const NO_RULE: Record<Exclude<Kind, "scheduled_job" | "change_order">, string> =
 export async function handle(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
   const kind = kindOf(delivery.kind);
   if (!kind) return deferred("R6 (default): no rule for this delivery kind; handed to a person. Nothing done.");
-  if (kind === "scheduled_job") return handled("No scheduled rule in the mold; nothing done.");
+  if (kind === "scheduled_job") return handled("R6 (default): the mold has no scheduled rule; nothing done.");
 
   const payload = delivery.payload ?? {};
   const orderId = text(payload.order_id);
@@ -173,7 +173,7 @@ export function onEvent(event: AppEvent): Answer {
   if (event.type === "refund.settled") {
     return handled(`Refund settled (${text(event.data.refund_id) ?? "no refund id"}); recorded. R6: no reply or ticket change is required by a rule, so nothing else is done.`);
   }
-  return handled("No rule for this event; recorded, nothing done.");
+  return handled("R6 (default): no rule for this event; recorded, nothing done.");
 }
 
 /**

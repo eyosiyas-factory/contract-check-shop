@@ -54,7 +54,32 @@ test("a refund asks for approval in the desk, and pays once when the approval is
   }
 });
 
-test("a repeated delivery gets the stored answer and asks for no second approval", async () => {
+test("R3: a repeated refund under a new request id returns the first answer, asks no second approval, and moves money once", async () => {
+  const calls: { tool: string; args: Record<string, unknown> }[] = [];
+  const store = new Store(":memory:", "test");
+  const desk = new Desk({ productId: "contract-check-shop-ad16031c", version: "test", product, services: services(calls), store });
+  try {
+    const base = { product_id: "contract-check-shop-ad16031c", kind: "deliver", virtual_now: "2026-01-05T09:00:00Z", payload: { order_id: "O-3", refund_cents: 400 } };
+    const first = await desk.deliver({ ...base, request_id: "req-3a" });
+    const repeat = await desk.deliver({ ...base, request_id: "req-3b" });
+    assert.equal(repeat.status, first.status, "the repeat gets the first answer's status");
+    assert.match(repeat.summary, /R2/, "the repeat's summary names the rule");
+    assert.equal(calls.filter((c) => c.tool === "teamchat_request_approval").length, 1, "one approval for two requests");
+
+    const decided = { type: "approval.decided", data: { approval_id: "appr-1", decision: "approved", by: "sam", subject: "deliver:req-3a" } };
+    await desk.event(decided);
+    await desk.event({ ...decided, webhook_id: "wh-2" });
+    const refunds = calls.filter((c) => c.tool === "payments_refund");
+    assert.equal(refunds.length, 1, "money moves once");
+    assert.equal(refunds[0]!.args.idempotency_key, "contract-check-shop-ad16031c:k1:money:order:O-3:refund:400:refund");
+    const approval = calls.find((c) => c.tool === "teamchat_request_approval")!;
+    assert.equal(approval.args.idempotency_key, "contract-check-shop-ad16031c:k1:money:order:O-3:refund:400:approval");
+  } finally {
+    store.close();
+  }
+});
+
+test("R3: a repeated delivery gets the stored answer and asks for no second approval", async () => {
   const calls: { tool: string; args: Record<string, unknown> }[] = [];
   const store = new Store(":memory:", "test");
   const desk = new Desk({ productId: "contract-check-shop-ad16031c", version: "test", product, services: services(calls), store });

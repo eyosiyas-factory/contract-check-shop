@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Answer, Delivery } from "../runtime/index.ts";
-import { changeCheck, decideApproval, handle, kindOf, onEvent, product, refundable, requested } from "../src/product.ts";
+import { changeCheck, decideApproval, handle, kindOf, onEvent, product, refundable, requested, subjectOf } from "../src/product.ts";
 import { fakeCtx, TOOLS } from "./fakes.ts";
 
 const NOW = "2026-01-05T09:00:00Z";
@@ -217,6 +217,22 @@ test("events: a settled refund is recorded; an unknown event does nothing", asyn
   namesRule(settled);
   const other = await product.event!({ type: "something.else", data: {} }, fakeCtx().ctx);
   assert.equal(other.status, "handled");
+  namesRule(other);
+});
+
+test("a scheduled job's answer names its rule", async () => {
+  const answer = await handle(delivery("scheduled job", {}), fakeCtx().ctx);
+  namesRule(answer);
+});
+
+test("R3: a repeat of the same money request maps to the same subject, whatever its request id", () => {
+  const first = subjectOf({ product_id: "p", request_id: "req-a", kind: "deliver", virtual_now: NOW, payload: { order_id: "O-1", refund_cents: 1250 } });
+  const repeat = subjectOf({ product_id: "p", request_id: "req-b", kind: "change order", virtual_now: NOW, payload: { order_id: "O-1", refund_cents: 1250, ticket_id: "T-9" } });
+  assert.equal(first, repeat);
+  const otherAmount = subjectOf({ product_id: "p", request_id: "req-c", kind: "deliver", virtual_now: NOW, payload: { order_id: "O-1", refund_cents: 1251 } });
+  assert.notEqual(first, otherAmount, "a different amount is a different request");
+  const credit = subjectOf({ product_id: "p", request_id: "req-d", kind: "deliver", virtual_now: NOW, payload: { order_id: "O-1", credit_cents: 1250 } });
+  assert.notEqual(first, credit, "a credit is a different request from a refund");
 });
 
 test("the product exports handle, approvalDecided and event", () => {
