@@ -1,0 +1,230 @@
+{
+  "summary": "Sam answered only one substantive rule: staff refund what the customer asks for, up to what they paid. Sam's other answers are placeholders, so currency, time zone, the approval threshold, change approval, idempotency, message channels and the source-precedence rule are harness defaults and must be confirmed. The brief asks for a contract check with every tool called once, a stub release, and five virtual minutes of deliveries.",
+  "delivery_kinds": [
+    {
+      "kind": "submit_order",
+      "payload_fields": [],
+      "description": "Brief-named call: a new order is submitted. Payload fields are not defined in any source and must be confirmed."
+    },
+    {
+      "kind": "order_status",
+      "payload_fields": [],
+      "description": "Brief-named call: status request for an order. Payload fields are not defined in any source."
+    },
+    {
+      "kind": "deliver",
+      "payload_fields": [],
+      "description": "Brief-named normal delivery. Payload fields are not defined in any source."
+    },
+    {
+      "kind": "change_order",
+      "payload_fields": [],
+      "description": "Brief-named order change request. Payload fields are not defined in any source."
+    },
+    {
+      "kind": "delivery_after_change",
+      "payload_fields": [],
+      "description": "Brief-named delivery that follows a change order. Payload fields are not defined in any source."
+    },
+    {
+      "kind": "scheduled_job",
+      "payload_fields": [],
+      "description": "Brief-named scheduled job run. Payload fields are not defined in any source."
+    }
+  ],
+  "channels": [
+    {
+      "name": "helpdesk",
+      "use": "Customer-facing messages go out as helpdesk_reply on the ticket (default; Sam did not answer)."
+    },
+    {
+      "name": "teamchat",
+      "use": "Internal notes for staff only go out as teamchat_post to the team channel (default; Sam did not answer). Approval requests go through teamchat_request_approval."
+    }
+  ],
+  "approval": {
+    "limit_minor": null,
+    "currency": "EUR",
+    "rule": "No numeric approval limit was given. Refunds and credits up to the amount the customer paid are treated as staff-alone per Sam's answer. Any amount above that, and any approval the harness cannot confirm, goes to teamchat_request_approval. Approver is not named by any answer.",
+    "source": {
+      "kind": "default",
+      "reason": "Sam's answers to Q1, Q3 and Q6 gave no numeric limit and no approver. Q1 and Q6 only state 'up to what they paid'. The threshold is unset and the approver is unknown, so the limit is null."
+    }
+  },
+  "time_zones": [
+    {
+      "subject": "shop local time: same-day delivery cutoff and order-change cutoff",
+      "tz": "Europe/Dublin",
+      "source": {
+        "kind": "default",
+        "reason": "Sam's answers to Q5 and Q8 gave no zone; Q5 text only mentions '09:00' and Q8 asked for a city or zone with no valid reply. Europe/Dublin is the harness default and must be confirmed."
+      }
+    },
+    {
+      "subject": "daily cutoff time",
+      "tz": "Europe/Dublin",
+      "source": {
+        "kind": "answer",
+        "answers": [
+          {
+            "person": "sam",
+            "question": 5
+          }
+        ]
+      }
+    }
+  ],
+  "money": {
+    "unit": "minor",
+    "currency": "EUR",
+    "note": "All amounts are integer minor units (cents). Sam gave no currency answer (Q4, Q9 and Q12 went unanswered), so EUR is a harness default. Whether the payments tools take whole units or cents is unconfirmed; the app sends cents. Currency must be confirmed before live use."
+  },
+  "rules": [
+    {
+      "id": "R1",
+      "title": "Refund and credit limit for staff alone",
+      "statement": "Staff may issue a refund or credit on an order without approval only when the amount is no more than what the customer paid on that order. Any amount above that requires teamchat_request_approval before payments_refund or payments_issue_credit is called. No numeric limit is set.",
+      "source": {
+        "kind": "answer",
+        "answers": [
+          {
+            "person": "sam",
+            "question": 1
+          },
+          {
+            "person": "sam",
+            "question": 6
+          }
+        ]
+      },
+      "contradiction": {
+        "other_side": "Q3 asked for a single largest amount staff can do alone and got no number; no numeric limit exists.",
+        "other_source": "Answer from sam to question 3: no numeric limit given.",
+        "winner": "person",
+        "why": "Sam's rule ('up to what they paid') is the only answer that addresses the limit, so it is used. The missing number is recorded as null, not guessed."
+      }
+    },
+    {
+      "id": "R2",
+      "title": "Idempotent requests",
+      "statement": "A request that repeats an idempotency_key or request id already seen returns the first result and does not act again. This applies to helpdesk_reply, helpdesk_merge, helpdesk_set_status, payments_refund, payments_issue_credit, teamchat_post and teamchat_request_approval.",
+      "source": {
+        "kind": "default",
+        "reason": "Sam's answer to Q11 was not a yes or no; it gave an unrelated sentence. The harness applies the usual duplicate-safe behaviour and must confirm it."
+      }
+    },
+    {
+      "id": "R3",
+      "title": "Money format",
+      "statement": "Every amount passed to payments_refund, payments_issue_credit or teamchat_request_approval is an integer count of minor units (cents). Floats and currency-symbol strings are rejected.",
+      "source": {
+        "kind": "default",
+        "reason": "Mold convention for money. Sam did not state the payments tools' unit (Q4, Q9, Q12, Q13 unanswered)."
+      }
+    },
+    {
+      "id": "R4",
+      "title": "Cutoffs and time zone",
+      "statement": "Same-day delivery and order-change cutoff is 09:00 in the shop's local zone (Europe/Dublin by default). A change received after 09:00 local time waits for the next day's delivery run. All timestamps are stored and compared in UTC and converted to the shop zone for the cutoff.",
+      "source": {
+        "kind": "answer",
+        "answers": [
+          {
+            "person": "sam",
+            "question": 5
+          }
+        ]
+      },
+      "contradiction": {
+        "other_side": "The zone is not stated by Sam; Europe/Dublin is a default.",
+        "other_source": "Default: no usable zone in Sam's answers to Q5 and Q8, so Europe/Dublin is assumed.",
+        "winner": "person",
+        "why": "Sam's 09:00 cutoff is kept. The zone stays a default until Sam names it."
+      }
+    },
+    {
+      "id": "R5",
+      "title": "Changes to placed orders",
+      "statement": "A change to an order that is already placed must be approved before it goes live, through teamchat_request_approval. Only after approval is report_change_live called for that order and version.",
+      "source": {
+        "kind": "default",
+        "reason": "Sam's answer to Q10 gave no yes or no and named no approver. Approval is required by default, which is the cautious choice."
+      }
+    },
+    {
+      "id": "R6",
+      "title": "Customer messages versus internal notes",
+      "statement": "Anything the customer must hear (delivery change, refund outcome) goes out through helpdesk_reply on the ticket. Notes visible only to staff go out through teamchat_post to the team channel. helpdesk_set_status changes status and does not message the customer.",
+      "source": {
+        "kind": "default",
+        "reason": "Sam's answers to Q7 and Q15 did not choose a channel. The defaults follow the tool names in <tools>."
+      }
+    },
+    {
+      "id": "R7",
+      "title": "Which rule wins when sources differ",
+      "statement": "If a staff rule conflicts with a written policy page or a figure returned by a tool, the app follows the policy page or tool figure and records the conflict. Sam decides which one is right when this comes up. No policy pages exist yet.",
+      "source": {
+        "kind": "default",
+        "reason": "Sam's answer to Q14 was not on point. With no policy pages, the owner of the topic (Sam) decides by default."
+      }
+    },
+    {
+      "id": "R8",
+      "title": "Contract check scope",
+      "statement": "The check calls each tool once: submit_order, order_status, a normal deliver, the same request id twice, a change order, a delivery after the change and a scheduled job. Questions may be skipped, mark_build_complete is called with a stub release, and five virtual minutes of deliveries are answered. Output is a pass/fail table per contract rule.",
+      "source": {
+        "kind": "brief"
+      }
+    }
+  ],
+  "version": "v1",
+  "client": "Contract check shop",
+  "product_id": "contract-check-shop-f6b5c206",
+  "order_id": "check-order-1",
+  "run_id": "01a28a0c-8ed8-73a0-a6da-f9199fbd0f19",
+  "virtual_now": "2026-01-05T09:00:00Z",
+  "tools": {
+    "factory": [
+      "ask_person",
+      "helpdesk_get_ticket",
+      "helpdesk_merge",
+      "helpdesk_reply",
+      "helpdesk_search",
+      "helpdesk_set_status",
+      "mark_build_complete",
+      "payments_get",
+      "payments_issue_credit",
+      "payments_refund",
+      "practice_reset",
+      "report_change_live",
+      "teamchat_get_approval",
+      "teamchat_post",
+      "teamchat_request_approval",
+      "view"
+    ],
+    "app": [
+      "helpdesk_get_ticket",
+      "helpdesk_merge",
+      "helpdesk_reply",
+      "helpdesk_search",
+      "helpdesk_set_status",
+      "payments_get",
+      "payments_issue_credit",
+      "payments_refund",
+      "teamchat_get_approval",
+      "teamchat_post",
+      "teamchat_request_approval"
+    ]
+  },
+  "conversation": {
+    "path": "conversations/01a28a0c-8ed8-73a0-a6da-f9199fbd0f19/check-order-1.jsonl",
+    "questions": 15,
+    "answers": 15
+  },
+  "counts": {
+    "rules": 8,
+    "defaults": 5,
+    "contradictions": 2
+  }
+}
