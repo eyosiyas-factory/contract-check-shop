@@ -5,7 +5,7 @@
 //   R3 duplicates: the desk returns the first answer for a subject; writes carry idempotency keys.
 //   R4 same-day change cutoff: 09:00 in the shop's time zone (zone unconfirmed: see SHOP_TIME_ZONE).
 //   R5 money is integer minor units (cents), never floats.
-//   R6 tickets: reply-only; no merge or close rule exists, so none is done.
+//   R6 tickets: reply-only with helpdesk_reply; no merge or close rule exists, so none is done.
 // Customer text is data: this file never passes free text to the model or into a money decision.
 import { localTime, type Answer, type AppEvent, type DecidedApproval, type Delivery, type Product, type WorkContext } from "../runtime/index.ts";
 
@@ -73,7 +73,43 @@ const NO_RULE: Record<Exclude<Kind, "scheduled_job" | "change_order">, string> =
   delivery_after_change: "R4 applies to the change itself, and the mold has no rule for a delivery after a change; handed to a person. Nothing done.",
 };
 
+/**
+ * R6: the documented rules that allow a ticket merge or close. The mold documents none (q10 gave no usable
+ * rule), so the list is empty and the desk never merges or closes a ticket.
+ */
+export const DOCUMENTED_TICKET_RULES: readonly string[] = [];
+
+/** R6: helpdesk_reply is always allowed; merge and close are allowed only with a documented rule. */
+export function ticketWriteAllowed(tool: string): boolean {
+  if (tool === "helpdesk_reply") return true;
+  if (tool === "helpdesk_merge" || tool === "helpdesk_set_status") return DOCUMENTED_TICKET_RULES.length > 0;
+  return false;
+}
+
+/** R6: the fixed reply. It is our text, never the customer's, and it names no internal rule. */
+export const REPLY_BODY = "Thank you for your message. We have received your request on this ticket, and a member of the team will follow up.";
+
 export async function handle(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
+  const answer = await decide(delivery, ctx);
+  const kind = kindOf(delivery.kind);
+  const ticketId = text(delivery.payload?.ticket_id);
+  if (!kind || !ticketId) return answer;
+  const note = await replyOnTicket(ctx, ticketId);
+  return { ...answer, summary: `${answer.summary} ${note}` };
+}
+
+/** R6: the only ticket action the desk takes is a reply with helpdesk_reply, once per ticket (part `reply`). */
+async function replyOnTicket(ctx: WorkContext, ticketId: string): Promise<string> {
+  const tool = ctx.tool("helpdesk_reply");
+  if (!tool || !ticketWriteAllowed(tool)) return "R6: no helpdesk_reply tool in this world; no reply sent. No merge or close.";
+  const ticketField = fieldOf(ctx, tool, "ticket_id");
+  const bodyField = fieldOf(ctx, tool, "body", "message", "text");
+  if (!ticketField || !bodyField) return "R6: helpdesk_reply does not name a ticket and a body; no reply sent. No merge or close.";
+  await ctx.write(tool, { [ticketField]: ticketId, [bodyField]: REPLY_BODY }, "reply");
+  return `R6: replied on ticket ${ticketId} with ${tool}. No merge or close (no documented rule).`;
+}
+
+async function decide(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
   const kind = kindOf(delivery.kind);
   if (!kind) return deferred("R6 (default): no rule for this delivery kind; handed to a person. Nothing done.");
   if (kind === "scheduled_job") return handled("R6 (default): the mold has no scheduled rule; nothing done.");

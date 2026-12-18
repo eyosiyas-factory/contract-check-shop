@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { Answer, Delivery } from "../runtime/index.ts";
-import { changeCheck, decideApproval, handle, kindOf, onEvent, product, refundable, requested, subjectOf } from "../src/product.ts";
+import { toCents, type Answer, type Delivery, type WorldTool } from "../runtime/index.ts";
+import { changeCheck, DOCUMENTED_TICKET_RULES, decideApproval, handle, kindOf, onEvent, product, REPLY_BODY, refundable, requested, subjectOf, ticketWriteAllowed } from "../src/product.ts";
 import { fakeCtx, TOOLS } from "./fakes.ts";
 
 const NOW = "2026-01-05T09:00:00Z";
@@ -108,7 +108,8 @@ test("R2: a refund above zero asks for teamchat approval first and moves no mone
   assert.equal(f.approvals[0]!.amountCents, 1250);
   assert.equal(f.approvals[0]!.channel, "teamchat");
   assert.equal(f.approvals[0]!.data.kind, "refund");
-  assert.equal(f.writes.length, 0, "no payment write before approval");
+  assert.equal(f.writes.filter((w) => w.tool.startsWith("payments_")).length, 0, "no payment write before approval");
+  assert.equal(f.writes.filter((w) => w.tool.startsWith("helpdesk_")).map((w) => w.tool).join(), "helpdesk_reply", "only the ticket reply is written");
 });
 
 test("R1: a refund above the amount paid is rejected and no approval is asked for", async () => {
@@ -239,4 +240,61 @@ test("the product exports handle, approvalDecided and event", () => {
   assert.equal(typeof product.handle, "function");
   assert.equal(typeof product.approvalDecided, "function");
   assert.equal(typeof product.event, "function");
+});
+
+test("R5: a 12.50 payment is sent as 1250 integer cents, from the request to the payment tool", async () => {
+  assert.equal(toCents(12.5), 1250, "the 12.50 example is 1250 minor units");
+  const asked = fakeCtx({ paid: { paid_cents: 5000, refunded_cents: 0 } });
+  await handle(delivery("deliver", { order_id: "O-1", refund_cents: toCents(12.5) }), asked.ctx);
+  assert.equal(asked.approvals[0]!.amountCents, 1250);
+  assert.equal(Number.isInteger(asked.approvals[0]!.amountCents), true);
+
+  const paid = fakeCtx({ paid: { paid_cents: 5000, refunded_cents: 0 } });
+  await decideApproval({ approvalId: "appr-1", decision: "approved", by: "sam", amountCents: 1250, data: { kind: "refund", order_id: "O-1", amount_cents: 1250 } }, paid.ctx);
+  assert.equal(paid.writes[0]!.args.amount_cents, 1250);
+});
+
+test("R5: an approval carrying a fractional amount (12.5) never reaches a payment tool", async () => {
+  const f = fakeCtx();
+  const answer = await decideApproval({ approvalId: "appr-1", decision: "approved", by: "sam", amountCents: 12.5, data: { kind: "refund", order_id: "O-1", amount_cents: 12.5 } }, f.ctx);
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /R2/);
+  assert.equal(f.writes.length, 0, "no payment write for a non-integer amount");
+});
+
+test("R6: ticket merge and close are refused with no documented rule; helpdesk_reply is the only ticket write", () => {
+  assert.equal(DOCUMENTED_TICKET_RULES.length, 0, "the mold documents no merge or close rule");
+  assert.equal(ticketWriteAllowed("helpdesk_reply"), true);
+  assert.equal(ticketWriteAllowed("helpdesk_merge"), false);
+  assert.equal(ticketWriteAllowed("helpdesk_set_status"), false);
+  assert.equal(ticketWriteAllowed("helpdesk_search"), false);
+  assert.equal(ticketWriteAllowed("helpdesk_get_ticket"), false);
+});
+
+test("R6: a ticket delivery is answered by a helpdesk_reply only, never a merge or a status change", async () => {
+  const extra: WorldTool[] = [
+    { name: "helpdesk_merge", inputSchema: { properties: { ticket_id: {}, into_ticket_id: {}, idempotency_key: {} } } },
+    { name: "helpdesk_set_status", inputSchema: { properties: { ticket_id: {}, status: {}, idempotency_key: {} } } },
+  ];
+  const f = fakeCtx({ tools: [...TOOLS, ...extra], paid: { paid_cents: 5000, refunded_cents: 0 } });
+  const answer = await handle(delivery("deliver", { order_id: "O-1", ticket_id: "T-7", refund_cents: 1250 }), f.ctx);
+  namesRule(answer);
+  assert.match(answer.summary, /R6: replied on ticket T-7 with helpdesk_reply/);
+  const ticketWrites = f.writes.filter((w) => w.tool.startsWith("helpdesk_"));
+  assert.deepEqual(ticketWrites.map((w) => w.tool), ["helpdesk_reply"]);
+  assert.equal(ticketWrites[0]!.part, "reply", "one reply under a stable part, so a repeat does nothing twice");
+  assert.deepEqual(ticketWrites[0]!.args, { ticket_id: "T-7", body: REPLY_BODY });
+  assert.equal(f.approvals.length, 1, "the refund is still approval-gated (R2)");
+});
+
+test("R6: a delivery with no ticket id gets no reply, and a world without helpdesk_reply gets none either", async () => {
+  const noTicket = fakeCtx();
+  await handle(delivery("deliver", { order_id: "O-1", refund_cents: 100 }), noTicket.ctx);
+  assert.equal(noTicket.writes.filter((w) => w.tool.startsWith("helpdesk_")).length, 0);
+
+  const noReplyTool = fakeCtx({ tools: TOOLS.filter((t) => t.name !== "helpdesk_reply") });
+  const answer = await handle(delivery("deliver", { ticket_id: "T-8" }), noReplyTool.ctx);
+  namesRule(answer);
+  assert.match(answer.summary, /no reply sent/);
+  assert.equal(noReplyTool.writes.length, 0);
 });
