@@ -67,6 +67,16 @@ test("change_order holds the old-version delivery under R4 with one stable inter
   assert.equal(writes[0]?.part, "hold-old-delivery");
 });
 
+test("R5: change_order is routed to the helpdesk for a person, and its only team chat write is the internal hold note", async () => {
+  const { ctx, writes, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R5-change-helpdesk" });
+  const answer = await product.handle(delivery("change_order", { request_id: "req-r5-change-helpdesk" }), ctx);
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /R5/);
+  assert.match(answer.summary, /helpdesk/);
+  assert.equal(approvals.length, 0);
+  assert.deepEqual(writes.map((w) => w.tool), ["teamchat_post"]);
+});
+
 test("change_order without a team chat tool still holds, and says a person must act", async () => {
   const { ctx, writes } = fakeCtx(["helpdesk_get_ticket"]);
   const answer = await product.handle(delivery("change_order"), ctx);
@@ -366,7 +376,8 @@ test("R5: a credit delivery goes through teamchat approval first, and team chat 
   assert.equal(routeFor("refund"), "teamchat", "refunds are approved in teamchat");
   assert.equal(routeFor("credit"), "teamchat", "credits are approved in teamchat");
   assert.equal(routeFor("order_status"), "helpdesk");
-  assert.equal(routeFor("change_order"), "teamchat");
+  assert.equal(routeFor("change_order"), "helpdesk", "change_order is an other request type: helpdesk by default");
+  assert.equal(routeFor("deliver"), "helpdesk");
   assert.equal(requestType(delivery("deliver", { payload: { request_type: "credit" } })), "credit");
   assert.equal(requestType(delivery("order_status", { payload: { request_type: "credit" } })), "order_status");
 });

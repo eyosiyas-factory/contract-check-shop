@@ -202,12 +202,13 @@ export function requestType(delivery: Delivery): string {
 }
 
 /**
- * R5 (DEFAULT, mold: Request routing): change_order is an internal hold note in team chat (R4); every
- * other request type, including order-status questions, goes to the helpdesk by default. Refunds and
- * credits are routed through teamchat_request_approval before anything is issued (see moneyRequest).
+ * R5 (DEFAULT, mold: Request routing): every request type, including order-status questions and
+ * change_order, goes to the helpdesk for a person. Refunds and credits are the only ones routed through
+ * team chat, as teamchat_request_approval before anything is issued (see moneyRequest). Team chat carries
+ * internal posts only (the R4 hold note), never a request's routing.
  */
 export function routeFor(type: string): Channel {
-  if (type === "refund" || type === "credit" || type === "change_order") return "teamchat";
+  if (type === "refund" || type === "credit") return "teamchat";
   return "helpdesk";
 }
 
@@ -321,8 +322,9 @@ async function route(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
     }
     return moneyRequest(delivery, ctx, money);
   }
-  if (routeFor(type) === "teamchat") {
-    // R4: the old-version delivery is held: not sent, not re-sent, not cancelled. A person decides.
+  if (type === "change_order") {
+    // R4: the old-version delivery is held: not sent, not re-sent, not cancelled. R5: a change is an other
+    // request type, so it goes to the helpdesk for a person; the internal hold note is the only team chat post.
     const posted = await postInternal(
       ctx,
       `Order change received (request ${delivery.request_id}). Old-version delivery HELD under R4: not sent, not re-sent, not cancelled. A person decides.`,
@@ -331,8 +333,8 @@ async function route(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
     return {
       status: "deferred",
       summary: posted
-        ? "R4, R5: old-version delivery held (not sent, not re-sent, not cancelled); internal note posted to teamchat for a person's decision."
-        : "R4, R5: old-version delivery held (not sent, not re-sent, not cancelled); no teamchat tool, so the note was not posted: handed to a person.",
+        ? "R4, R5: old-version delivery held (not sent, not re-sent, not cancelled); routed to the helpdesk for a person's decision, with an internal note posted to teamchat."
+        : "R4, R5: old-version delivery held (not sent, not re-sent, not cancelled); routed to the helpdesk; no teamchat tool, so the internal note was not posted: handed to a person.",
     };
   }
   if (type === "scheduled_job") {
