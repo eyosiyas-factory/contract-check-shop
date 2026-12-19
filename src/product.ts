@@ -46,15 +46,16 @@ export function utcStamp(iso: string): string {
 export interface Payment {
   paidMinor: number;
   refundedMinor: number;
+  creditedMinor: number;
   bookedDelivery: boolean;
 }
 
-/** What the customer may still be refunded or credited on the order (R1). */
+/** What the customer may still be refunded or credited on the order, refunds and credits together (R1). */
 export function remainingMinor(payment: Payment): number {
-  return payment.paidMinor - payment.refundedMinor;
+  return payment.paidMinor - payment.refundedMinor - payment.creditedMinor;
 }
 
-/** Reads the paid amount, refunds so far and any booked delivery from a payments answer. Undefined if the paid amount is not whole minor units. */
+/** Reads the paid amount, refunds and credits so far and any booked delivery from a payments answer. Undefined if the paid amount is not whole minor units. */
 export function readPayment(response: unknown): Payment | undefined {
   if (!isObject(response)) return undefined;
   const scopes = [response, response.payment, response.order].filter(isObject);
@@ -65,8 +66,9 @@ export function readPayment(response: unknown): Payment | undefined {
   const paid = pick(["paid_minor", "amount_paid_minor", "paid_cents", "amount_paid_cents"]);
   if (paid === undefined) return undefined;
   const refunded = pick(["refunded_minor", "amount_refunded_minor", "refunded_cents", "amount_refunded_cents"]) ?? 0;
+  const credited = pick(["credited_minor", "amount_credited_minor", "credited_cents", "amount_credited_cents"]) ?? 0;
   const bookedDelivery = scopes.some((s) => s.delivery_booked === true || s.booked_delivery === true || s.delivery_status === "booked");
-  return { paidMinor: paid, refundedMinor: refunded, bookedDelivery };
+  return { paidMinor: paid, refundedMinor: refunded, creditedMinor: credited, bookedDelivery };
 }
 
 export interface Reading {
@@ -246,6 +248,8 @@ export const product: Product = {
   subject(delivery) {
     const job = scheduleJob(delivery);
     if (job !== undefined) return `schedule:${job}:${shopDate(delivery.virtual_now)}`;
+    // R4: one subject per ticket, so a repeat of the same request (same request_id, or the same key
+    // under a new request_id) gets the first answer from the runtime's store and acts nothing again.
     const ticket = str(delivery.payload.ticket_id);
     return ticket ? `ticket:${ticket}` : `${delivery.kind}:${delivery.request_id}`;
   },

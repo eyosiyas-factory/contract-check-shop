@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { DecidedApproval, Delivery, WorkContext, WorldTool } from "../runtime/index.ts";
+import { Desk, Store, type DecidedApproval, type Delivery, type Services, type WorkContext, type WorldTool } from "../runtime/index.ts";
 import { isMinor, needsApproval, parseReading, readPayment, remainingMinor, shopDate, product } from "../src/product.ts";
 
 const json = (value: Record<string, unknown>): string => JSON.stringify(value);
@@ -109,11 +109,25 @@ test("with no limit given, every amount needs approval (R2)", () => {
 });
 
 test("payments answer is read in minor units and refuses fractions (R7)", () => {
-  assert.deepEqual(readPayment({ paid_minor: 2500, refunded_minor: 500 }), { paidMinor: 2500, refundedMinor: 500, bookedDelivery: false });
+  assert.deepEqual(readPayment({ paid_minor: 2500, refunded_minor: 500 }), { paidMinor: 2500, refundedMinor: 500, creditedMinor: 0, bookedDelivery: false });
   assert.equal(readPayment({ paid_minor: 12.5 }), undefined);
   assert.equal(readPayment({ refunded_minor: 5 }), undefined);
   assert.equal(readPayment({ paid_minor: 2500, delivery_booked: true })?.bookedDelivery, true);
-  assert.equal(remainingMinor({ paidMinor: 2500, refundedMinor: 2000, bookedDelivery: false }), 500);
+  assert.equal(remainingMinor({ paidMinor: 2500, refundedMinor: 2000, creditedMinor: 0, bookedDelivery: false }), 500);
+});
+
+test("refunds and credits together may not exceed what the customer paid (R1)", () => {
+  assert.equal(remainingMinor({ paidMinor: 2500, refundedMinor: 1000, creditedMinor: 1000, bookedDelivery: false }), 500);
+  assert.equal(remainingMinor({ paidMinor: 2500, refundedMinor: 1000, creditedMinor: 1600, bookedDelivery: false }), -100);
+});
+
+test("a credit counts against the ceiling already used by refunds on the order (R1)", async () => {
+  const f = fakeCtx({ reading: { intent: "credit", amount_minor: 600 }, payment: { order_id: "O-1", paid_minor: 2500, refunded_minor: 1000, credited_minor: 1000 } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(answer.status, "rejected");
+  assert.match(answer.summary, /R1/);
+  assert.equal(f.approvals.length, 0);
+  assert.equal(f.writes.length, 0);
 });
 
 test("model reading: only a whole-minor amount and a known intent count (R7)", () => {
@@ -274,6 +288,64 @@ test("refund.settled is recorded and moves no further money (R7)", async () => {
   assert.equal(answer?.status, "handled");
   assert.match(answer?.summary ?? "", /1000 minor units/);
   assert.equal(f.writes.length, 0);
+});
+
+/** The real desk (its one-answer-per-subject store and approval settling) over an in-memory store and a fake world. */
+function deskWorld(): { desk: Desk; log: { tool: string; args: Record<string, unknown> }[] } {
+  const log: { tool: string; args: Record<string, unknown> }[] = [];
+  const services: Services = {
+    tools: async () => Object.entries(SCHEMAS).map(([name, props]) => ({ name, inputSchema: { properties: Object.fromEntries(props.map((p) => [p, {}])) } })),
+    call: async (tool, args) => {
+      log.push({ tool, args });
+      if (tool === "helpdesk_get_ticket") return { ticket_id: "T-1", body: "I would like a refund" };
+      if (tool === "payments_get") return { order_id: "O-1", paid_minor: 2500, refunded_minor: 0 };
+      if (tool === "teamchat_request_approval") return { approval_id: "A-9" };
+      if (tool === "payments_refund") return { ok: true };
+      throw new Error(`unexpected call ${tool}`);
+    },
+    model: async () => ({ text: json({ intent: "refund", amount_minor: 1000 }), tokensIn: 0, tokensOut: 0, costUsd: 0 }),
+  };
+  const store = new Store(":memory:", "test");
+  return { desk: new Desk({ productId: "contract-check-shop-1aa267ae", version: "test", product, services, store }), log };
+}
+
+const deliveryFor = (requestId: string): Delivery => ({
+  product_id: "contract-check-shop-1aa267ae",
+  request_id: requestId,
+  kind: "ticket.created",
+  virtual_now: "2026-01-05T09:00:00Z",
+  payload: { ticket_id: "T-1", order_id: "O-1" },
+});
+
+test("the same request id again returns the first result and asks for no second approval (R4)", async () => {
+  const w = deskWorld();
+  const first = await w.desk.deliver(deliveryFor("r-1"));
+  const again = await w.desk.deliver(deliveryFor("r-1"));
+  assert.equal(first.status, "deferred");
+  assert.equal(again.status, "deferred");
+  assert.match(again.summary, /Already answered/);
+  assert.match(again.summary, /R2/);
+  assert.equal(w.log.filter((c) => c.tool === "teamchat_request_approval").length, 1);
+});
+
+test("the same key under a new request id gets the first result and acts nothing again (R4)", async () => {
+  const w = deskWorld();
+  await w.desk.deliver(deliveryFor("r-1"));
+  const again = await w.desk.deliver(deliveryFor("r-2"));
+  assert.match(again.summary, /Already answered/);
+  assert.equal(w.log.filter((c) => c.tool === "teamchat_request_approval").length, 1);
+  assert.equal(w.log.filter((c) => c.tool === "payments_refund").length, 0);
+});
+
+test("a repeated approval decision moves the money once and returns the settled result (R4)", async () => {
+  const w = deskWorld();
+  await w.desk.deliver(deliveryFor("r-1"));
+  const decision = { type: "approval.decided", data: { approval_id: "A-9", decision: "approved", by: "sam", subject: "order O-1" } };
+  const settled = await w.desk.event(decision);
+  const repeat = await w.desk.event(decision);
+  assert.equal(settled.status, "handled");
+  assert.match(repeat.summary, /already settled/);
+  assert.equal(w.log.filter((c) => c.tool === "payments_refund").length, 1);
 });
 
 test("an unknown delivery is handed to a person", async () => {
