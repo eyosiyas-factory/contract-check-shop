@@ -1,7 +1,7 @@
 // Contract check shop: the rules in mold/mold.md, written for this client.
 //   R1 refund or credit never exceeds the amount paid (capped before approval)
 //   R2 every refund or credit is approved in teamchat first, moved only in approvalDecided
-//   R3 a repeated request is answered from the store (the runtime keeps one answer per subject)
+//   R3 a request whose request id or idempotency key was already taken by another subject is ignored (DEFAULT)
 //   R4 a changed order holds its old-version delivery: not sent, not re-sent, not cancelled
 //   R5 order requests route to the helpdesk for a person; team chat is for internal posts
 //   R6 money is integer minor units; amounts are never decimals
@@ -89,8 +89,61 @@ function str(v: unknown): string | undefined {
   return typeof v === "string" && v.trim() !== "" ? v : typeof v === "number" ? String(v) : undefined;
 }
 
+/**
+ * R3: which request ids and idempotency keys have been taken, and by which subject. The runtime already
+ * replays the stored answer for a repeat on the same subject; this map catches the same request id or
+ * key arriving under another subject (e.g. another ticket), which must not act a second time.
+ */
+const takenRequests = new Map<string, string>();
+
+/** The keys a request carries: its request id, and its idempotency key when the payload has one. */
+export function requestKeys(delivery: Delivery): string[] {
+  const keys = [`request:${delivery.request_id}`];
+  const idempotencyKey = str(delivery.payload.idempotency_key);
+  if (idempotencyKey) keys.push(`idempotency:${idempotencyKey}`);
+  return keys;
+}
+
+/** R3: the subject that took one of these keys first, when that is a different subject; else undefined. */
+function takenElsewhere(keys: string[], subject: string): string | undefined {
+  for (const key of keys) {
+    const owner = takenRequests.get(key);
+    if (owner !== undefined && owner !== subject) return owner;
+  }
+  return undefined;
+}
+
 export const product: Product = {
+  /** R3 gate: a repeated request is ignored; otherwise its keys are taken and the request is routed. */
   async handle(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
+    const keys = requestKeys(delivery);
+    const first = takenElsewhere(keys, ctx.subject);
+    if (first !== undefined) {
+      return {
+        status: "handled",
+        summary: `R3: request ${delivery.request_id} was already seen (first taken on ${first}); ignored. Nothing was done.`,
+      };
+    }
+    for (const key of keys) if (!takenRequests.has(key)) takenRequests.set(key, ctx.subject);
+    try {
+      return await route(delivery, ctx);
+    } catch (err) {
+      // Nothing was answered: release this subject's keys so the runtime's later retry can run.
+      for (const key of keys) if (takenRequests.get(key) === ctx.subject) takenRequests.delete(key);
+      throw err;
+    }
+  },
+
+  async approvalDecided(approval: DecidedApproval, ctx: WorkContext): Promise<Answer> {
+    return settleApproval(approval, ctx);
+  },
+
+  async event(event: AppEvent, ctx: WorkContext): Promise<Answer> {
+    return handleEvent(event, ctx);
+  },
+};
+
+async function route(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
     switch (delivery.kind) {
       case "deliver":
       case "submit_order":
@@ -125,9 +178,10 @@ export const product: Product = {
       default:
         return { status: "deferred", summary: `Unknown delivery ${delivery.kind}: handed to a person. Nothing was done.` };
     }
-  },
+}
 
-  async approvalDecided(approval: DecidedApproval, ctx: WorkContext): Promise<Answer> {
+/** R2: an approval granted issues its money move once, with the approved amount, which must stay within the amount paid. */
+async function settleApproval(approval: DecidedApproval, ctx: WorkContext): Promise<Answer> {
     const by = approval.by ? ` by ${approval.by}` : "";
     if (approval.decision !== "approved") {
       return { status: "handled", summary: `R2: approval ${approval.approvalId} was rejected${by}. No refund or credit was issued.` };
@@ -153,9 +207,10 @@ export const product: Product = {
       status: "handled",
       summary: `R2: approval ${approval.approvalId} granted${by}. Issued ${kind} of ${amount} ${CURRENCY} minor units on payment ${paymentId} via ${tool} (R1: within the amount paid of ${paid}).`,
     };
-  },
+}
 
-  async event(event: AppEvent, ctx: WorkContext): Promise<Answer> {
+/** Events: refund.settled posts one internal note under a stable part; others are recorded. */
+async function handleEvent(event: AppEvent, ctx: WorkContext): Promise<Answer> {
     if (event.type !== "refund.settled") {
       return { status: "handled", summary: `Recorded ${event.type}; nothing to do.` };
     }
@@ -170,5 +225,4 @@ export const product: Product = {
         ? `Refund ${refundId} settled: internal note posted to teamchat (no money moved again).`
         : `Refund ${refundId} settled: no teamchat tool, so no note was posted (no money moved again).`,
     };
-  },
-};
+}

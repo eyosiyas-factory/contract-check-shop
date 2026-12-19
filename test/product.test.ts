@@ -252,3 +252,85 @@ test("Desk: an approval granted through the runtime issues the refund once, and 
   assert.equal(calls.filter((c) => c.tool === "payments_refund").length, 1);
   store.close();
 });
+
+// R3: a repeated request id or idempotency key is ignored; it must not act a second time.
+test("R3: a repeated request id under another ticket is ignored and acts nothing", async () => {
+  const first = fakeCtx(ALL_TOOLS, { subject: "ticket:R3-1" });
+  await product.handle(delivery("change_order", { request_id: "req-r3-a" }), first.ctx);
+  assert.equal(first.writes.length, 1);
+
+  const second = fakeCtx(ALL_TOOLS, { subject: "ticket:R3-2" });
+  const answer = await product.handle(delivery("change_order", { request_id: "req-r3-a" }), second.ctx);
+  assert.equal(answer.status, "handled");
+  assert.match(answer.summary, /R3/);
+  assert.match(answer.summary, /ignored/);
+  assert.equal(second.writes.length, 0);
+});
+
+test("R3: a repeated idempotency key under another ticket (new request id) is ignored", async () => {
+  const first = fakeCtx(ALL_TOOLS, { subject: "ticket:R3-3" });
+  await product.handle(delivery("order_status", { request_id: "req-r3-b1", payload: { idempotency_key: "K-r3-b" } }), first.ctx);
+
+  const second = fakeCtx(ALL_TOOLS, { subject: "ticket:R3-4" });
+  const answer = await product.handle(delivery("order_status", { request_id: "req-r3-b2", payload: { idempotency_key: "K-r3-b" } }), second.ctx);
+  assert.match(answer.summary, /R3/);
+  assert.match(answer.summary, /ignored/);
+  assert.equal(second.writes.length, 0);
+});
+
+test("R3: a request that failed temporarily is not treated as seen, so its retry runs", async () => {
+  const { ctx, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R3-5" });
+  let failures = 1;
+  ctx.write = async (tool, args, part) => {
+    if (failures-- > 0) throw new Error("temporary");
+    writes.push({ tool, args, part });
+    return { ok: true };
+  };
+  await assert.rejects(product.handle(delivery("change_order", { request_id: "req-r3-c" }), ctx), /temporary/);
+  const retry = await product.handle(delivery("change_order", { request_id: "req-r3-c" }), ctx);
+  assert.match(retry.summary, /R4/);
+  assert.equal(writes.length, 1);
+});
+
+test("R3 through the runtime: a repeat on the same ticket gets the stored answer; a repeat id on another ticket is ignored", async () => {
+  const calls: Call[] = [];
+  const tools: WorldTool[] = [{ name: "teamchat_post", inputSchema: { properties: { message: {}, text: {}, idempotency_key: {} }, required: [] } }];
+  const services: Services = {
+    tools: async () => tools,
+    call: async (tool, args) => {
+      calls.push({ tool, args });
+      return { ok: true };
+    },
+    model: async () => ({ text: "", tokensIn: 0, tokensOut: 0, costUsd: 0 }),
+  };
+  const store = new Store(":memory:", "test");
+  const desk = new Desk({ productId: "contract-check-shop-47e28e58", version: "test", product, services, store });
+  const at = (request_id: string, ticket_id: string): Delivery => ({
+    product_id: "contract-check-shop-47e28e58",
+    request_id,
+    kind: "change_order",
+    virtual_now: "2026-01-05T09:00:00Z",
+    payload: { ticket_id },
+  });
+
+  const first = await desk.deliver(at("req-r3-desk-1", "T-R3-9"));
+  assert.equal(first.status, "deferred");
+  const repeatSameTicket = await desk.deliver(at("req-r3-desk-2", "T-R3-9"));
+  assert.match(repeatSameTicket.summary, /Already answered/);
+  const repeatOtherTicket = await desk.deliver(at("req-r3-desk-1", "T-R3-10"));
+  assert.match(repeatOtherTicket.summary, /R3/);
+  assert.equal(calls.filter((c) => c.tool === "teamchat_post").length, 1);
+  store.close();
+});
+
+// R4: a changed order holds its old-version delivery; nothing is sent, re-sent or cancelled.
+test("R4: a change_order moves no money, requests no approval, and calls no send or cancel tool", async () => {
+  const { ctx, writes, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R4-1" });
+  const answer = await product.handle(delivery("change_order", { request_id: "req-r4-1" }), ctx);
+  assert.match(answer.summary, /R4/);
+  assert.match(answer.summary, /not re-sent/);
+  assert.match(answer.summary, /not cancelled/);
+  assert.equal(approvals.length, 0);
+  assert.deepEqual(writes.map((w) => w.tool), ["teamchat_post"]);
+  assert.ok(!writes.some((w) => /send|cancel|refund|credit/.test(w.tool)));
+});
