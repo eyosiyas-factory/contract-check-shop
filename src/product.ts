@@ -3,9 +3,11 @@
 //   R2 every refund or credit is approved in teamchat first, moved only in approvalDecided
 //   R3 a request whose request id or idempotency key was already taken by another subject is ignored (DEFAULT)
 //   R4 a changed order holds its old-version delivery: not sent, not re-sent, not cancelled
-//   R5 order requests route to the helpdesk for a person; team chat is for internal posts
-//   R6 money is integer minor units; amounts are never decimals
-//   R7 a policy page wins over a stated answer (no policy pages were supplied yet)
+//   R5 request routing (DEFAULT): order requests and other request types go to the helpdesk for a person;
+//      refunds and credits go through teamchat_request_approval first; team chat is for internal posts only
+//   R6 money format (DEFAULT): money is integer minor units; a decimal amount is converted to its integer
+//      minor-unit count before anything is sent, and a decimal is never sent
+//   R7 policy page versus stated answer (DEFAULT): the policy page is followed when they disagree, until a person settles it
 // Time zones (mold: Time zones, defaults): shop business day, cutoffs and scheduled jobs are UTC.
 import { localTime, type Answer, type AppEvent, type DecidedApproval, type Delivery, type Product, type WorkContext } from "../runtime/index.ts";
 
@@ -45,6 +47,32 @@ export function capToPaid(requestedCents: number, paidCents: number): number {
 }
 
 /**
+ * R6: a decimal amount in major units (a string such as "12.50", or a number such as 12.5) becomes its
+ * integer count of minor units (1250). Parsed as text, so no float rounding happens. An amount with more
+ * than two decimal places, a sign, an exponent or any other shape is refused (undefined), never rounded.
+ */
+export function toMinorUnits(value: unknown): number | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  if (typeof value === "number" && !Number.isFinite(value)) return undefined;
+  const text = String(value).trim();
+  const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(text);
+  if (!m) return undefined;
+  const minor = Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0"));
+  return isMinorUnits(minor) ? minor : undefined;
+}
+
+/**
+ * R6: a money field of a request. `<base>_cents` must already be integer minor units; `<base>` is a
+ * major-unit amount, converted with toMinorUnits. Undefined when absent or not a valid amount.
+ */
+export function minorField(payload: Record<string, unknown>, base: string): number | undefined {
+  const cents = payload[`${base}_cents`];
+  if (cents !== undefined) return isMinorUnits(cents) ? cents : undefined;
+  if (payload[base] === undefined) return undefined;
+  return toMinorUnits(payload[base]);
+}
+
+/**
  * R1 + R2: cap the money move to the amount paid, then ask teamchat for approval. Moves no money here;
  * the refund or credit is issued only in `approvalDecided` when the approval is granted.
  */
@@ -73,7 +101,7 @@ export async function requestMoney(ctx: WorkContext, req: MoneyRequest): Promise
   const capNote = amountCents < req.requestedCents ? `, capped from ${req.requestedCents} to the amount paid (R1)` : "";
   return {
     status: "deferred",
-    summary: `R2: asked ${APPROVAL_CHANNEL} to approve a ${req.kind} of ${amountCents} ${CURRENCY} minor units on payment ${req.paymentId}${capNote} (approval ${approvalId}). Nothing was issued yet.`,
+    summary: `R2, R5: asked ${APPROVAL_CHANNEL} (teamchat_request_approval) to approve a ${req.kind} of ${amountCents} ${CURRENCY} minor units on payment ${req.paymentId}${capNote} (approval ${approvalId}). Nothing was issued yet.`,
   };
 }
 
@@ -126,7 +154,7 @@ export const product: Product = {
     }
     for (const key of keys) if (!takenRequests.has(key)) takenRequests.set(key, ctx.subject);
     try {
-      return await route(delivery, ctx);
+      return await respond(delivery, ctx);
     } catch (err) {
       // Nothing was answered: release this subject's keys so the runtime's later retry can run.
       for (const key of keys) if (takenRequests.get(key) === ctx.subject) takenRequests.delete(key);
@@ -143,41 +171,151 @@ export const product: Product = {
   },
 };
 
+// ---- R5: request routing -------------------------------------------------------------------------
+
+/** Where a request goes. Team chat is only for internal posts and approvals; everything else is a person on the helpdesk. */
+export type Channel = "helpdesk" | "teamchat";
+
+/**
+ * The request type of a delivery. A `deliver` may name its type in `payload.request_type`; otherwise the
+ * delivery kind is the type.
+ */
+export function requestType(delivery: Delivery): string {
+  if (delivery.kind === "deliver") {
+    const named = str(delivery.payload.request_type);
+    if (named) return named;
+  }
+  return delivery.kind;
+}
+
+/**
+ * R5 (DEFAULT, mold: Request routing): change_order is an internal hold note in team chat (R4); every
+ * other request type, including order-status questions, goes to the helpdesk by default. Refunds and
+ * credits are routed through teamchat_request_approval before anything is issued (see moneyRequest).
+ */
+export function routeFor(type: string): Channel {
+  if (type === "refund" || type === "credit" || type === "change_order") return "teamchat";
+  return "helpdesk";
+}
+
+// ---- R7: policy page versus stated answer --------------------------------------------------------
+
+export interface PolicyCheck {
+  /** `policy`: the policy page is what is followed. `stated`: no policy page was supplied. `none`: neither was. */
+  basis: "policy" | "stated" | "none";
+  /** The policy page's text, when one was supplied. */
+  policy?: string;
+  /** The stated answer's text, when one was supplied. */
+  stated?: string;
+  /** True when a policy page and a stated answer were both supplied and disagree. */
+  conflict: boolean;
+}
+
+/** Compare two texts as a reader would: case, spacing and ends do not count as a disagreement. */
+function sameAnswer(a: string, b: string): boolean {
+  const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+  return norm(a) === norm(b);
+}
+
+/**
+ * R7 (DEFAULT, mold: Policy page versus stated answer): when a policy page and a stated answer disagree,
+ * the policy page is followed until a person settles the conflict. With no policy page, nothing can be
+ * checked and nothing is in conflict.
+ */
+export function followPolicy(policy: string | undefined, stated: string | undefined): PolicyCheck {
+  const p = policy !== undefined && policy.trim() !== "" ? policy : undefined;
+  const s = stated !== undefined && stated.trim() !== "" ? stated : undefined;
+  if (p === undefined) return { basis: s === undefined ? "none" : "stated", ...(s !== undefined ? { stated: s } : {}), conflict: false };
+  if (s === undefined || sameAnswer(p, s)) return { basis: "policy", policy: p, ...(s !== undefined ? { stated: s } : {}), conflict: false };
+  return { basis: "policy", policy: p, stated: s, conflict: true };
+}
+
+/** Text for a teamchat note, clipped so one long customer text cannot flood it. */
+function clipText(text: string | undefined, max = 300): string {
+  if (text === undefined) return "(none)";
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function clipSummary(s: string): string {
+  return s.length > 2000 ? `${s.slice(0, 1999)}…` : s;
+}
+
+/**
+ * Every delivery: R7 first (a policy page wins over a stated answer; a conflict is noted to team chat for
+ * a person to settle), then R5 routing of the request.
+ */
+async function respond(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
+  const check = followPolicy(str(delivery.payload.policy_page), str(delivery.payload.stated_answer));
+  let r7: string;
+  if (check.conflict) {
+    const posted = await postInternal(
+      ctx,
+      `R7: the policy page and the stated answer disagree on ${ctx.subject}. The policy page is followed until a person settles it. Policy: ${clipText(check.policy)} | Stated: ${clipText(check.stated)}`,
+      "policy-conflict",
+    );
+    r7 = `R7: policy page and stated answer disagree; the policy page is followed until a person settles it. ${posted ? "Internal note posted to teamchat." : "No teamchat tool, so no note was posted: handed to a person."} `;
+  } else if (check.basis === "policy") {
+    r7 = check.stated !== undefined ? "R7: policy page and stated answer agree; the policy page is followed. " : "R7: policy page followed. ";
+  } else {
+    r7 = "R7: no policy page was supplied, so no conflict can be checked. ";
+  }
+  const routed = await route(delivery, ctx);
+  // A conflict needs a person to settle it, so an otherwise handled answer is deferred.
+  const status = check.conflict && routed.status === "handled" ? "deferred" : routed.status;
+  return { status, summary: clipSummary(r7 + routed.summary) };
+}
+
 async function route(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
-    switch (delivery.kind) {
-      case "deliver":
-      case "submit_order":
-      case "order_status":
-        // R5: routed to the helpdesk; no payload fields were given, so no money and no writes.
-        return {
-          status: "deferred",
-          summary: `R5: ${delivery.kind} routed to the helpdesk for a person. No payload fields were given, so no money moved and nothing was sent.`,
-        };
-      case "change_order": {
-        // R4: the old-version delivery is held: not sent, not re-sent, not cancelled. A person decides.
-        const posted = await postInternal(
-          ctx,
-          `Order change received (request ${delivery.request_id}). Old-version delivery HELD under R4: not sent, not re-sent, not cancelled. A person decides.`,
-          "hold-old-delivery",
-        );
-        return {
-          status: "deferred",
-          summary: posted
-            ? "R4: old-version delivery held (not sent, not re-sent, not cancelled); internal note posted to teamchat for a person's decision."
-            : "R4: old-version delivery held (not sent, not re-sent, not cancelled); no teamchat tool, so the note was not posted: handed to a person.",
-        };
-      }
-      case "scheduled_job": {
-        // Time zone default: scheduled jobs and the business day are in UTC, from the world's clock.
-        const at = localTime(delivery.virtual_now, SHOP_TIME_ZONE);
-        return {
-          status: "deferred",
-          summary: `Scheduled job at ${at.date} ${at.time} ${SHOP_TIME_ZONE} (business day in UTC, time-zone default). No payload fields were given, so nothing was sent; handed to a person.`,
-        };
-      }
-      default:
-        return { status: "deferred", summary: `Unknown delivery ${delivery.kind}: handed to a person. Nothing was done.` };
-    }
+  const type = requestType(delivery);
+  // R5: any refund or credit goes through teamchat_request_approval first (R1 cap, R2 approval, R6 units).
+  if (type === "refund" || type === "credit") return moneyRequest(delivery, ctx, type);
+  if (routeFor(type) === "teamchat") {
+    // R4: the old-version delivery is held: not sent, not re-sent, not cancelled. A person decides.
+    const posted = await postInternal(
+      ctx,
+      `Order change received (request ${delivery.request_id}). Old-version delivery HELD under R4: not sent, not re-sent, not cancelled. A person decides.`,
+      "hold-old-delivery",
+    );
+    return {
+      status: "deferred",
+      summary: posted
+        ? "R4, R5: old-version delivery held (not sent, not re-sent, not cancelled); internal note posted to teamchat for a person's decision."
+        : "R4, R5: old-version delivery held (not sent, not re-sent, not cancelled); no teamchat tool, so the note was not posted: handed to a person.",
+    };
+  }
+  if (type === "scheduled_job") {
+    // Time zone default: scheduled jobs and the business day are in UTC, from the world's clock.
+    const at = localTime(delivery.virtual_now, SHOP_TIME_ZONE);
+    return {
+      status: "deferred",
+      summary: `R5: scheduled job at ${at.date} ${at.time} ${SHOP_TIME_ZONE} (business day in UTC, time-zone default) routed to the helpdesk for a person. No payload fields were given, so nothing was sent.`,
+    };
+  }
+  // R5: order-status questions and other request types go to the helpdesk for a person. No money, no writes.
+  return {
+    status: "deferred",
+    summary: `R5: ${type} routed to the helpdesk for a person (default routing). Nothing was sent and no money moved.`,
+  };
+}
+
+/** R5 + R6 + R1 + R2: a refund or credit request, amounts converted to integer minor units, then approval. */
+async function moneyRequest(delivery: Delivery, ctx: WorkContext, kind: MoneyKind): Promise<Answer> {
+  const p = delivery.payload;
+  const paid = minorField(p, "paid");
+  const requested = minorField(p, "requested");
+  if (paid === undefined || requested === undefined) {
+    return {
+      status: "rejected",
+      summary: `R6: ${kind} amounts must be integer minor units (paid_cents, requested_cents) or a decimal amount of at most two places (paid, requested); the request was refused. Nothing was asked or issued.`,
+    };
+  }
+  return requestMoney(ctx, {
+    kind,
+    paymentId: str(p.payment_id) ?? "",
+    paidCents: paid,
+    requestedCents: requested,
+    reason: `R5: ${kind} request routed to teamchat_request_approval.`,
+  });
 }
 
 /** R2: an approval granted issues its money move once, with the approved amount, which must stay within the amount paid. */

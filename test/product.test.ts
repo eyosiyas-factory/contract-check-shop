@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Desk, Store, type Delivery, type WorkContext, type WorldTool, type Services } from "../runtime/index.ts";
-import { capToPaid, CURRENCY, isMinorUnits, product, requestMoney } from "../src/product.ts";
+import { capToPaid, CURRENCY, followPolicy, isMinorUnits, minorField, product, requestMoney, requestType, routeFor, toMinorUnits } from "../src/product.ts";
 
 type Call = { tool: string; args: Record<string, unknown>; part?: string };
 
@@ -333,4 +333,173 @@ test("R4: a change_order moves no money, requests no approval, and calls no send
   assert.equal(approvals.length, 0);
   assert.deepEqual(writes.map((w) => w.tool), ["teamchat_post"]);
   assert.ok(!writes.some((w) => /send|cancel|refund|credit/.test(w.tool)));
+});
+
+// ---- R5: request routing (DEFAULT) ----------------------------------------------------------------
+
+test("R5: order-status questions and other request types route to the helpdesk by default", async () => {
+  for (const kind of ["order_status", "submit_order", "deliver", "some_other_type"]) {
+    const { ctx, writes, approvals } = fakeCtx(ALL_TOOLS, { subject: `ticket:R5-${kind}` });
+    const answer = await product.handle(delivery(kind, { request_id: `req-r5-${kind}` }), ctx);
+    assert.match(answer.summary, /R5/);
+    assert.match(answer.summary, /helpdesk/);
+    assert.equal(writes.length, 0, `${kind} must not write`);
+    assert.equal(approvals.length, 0, `${kind} must not ask for approval`);
+  }
+});
+
+test("R5: a deliver that names request_type refund is routed through teamchat approval, not the helpdesk", async () => {
+  const { ctx, writes, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R5-refund" });
+  const answer = await product.handle(
+    delivery("deliver", { request_id: "req-r5-refund", payload: { request_type: "refund", payment_id: "P-5", paid: "12.50", requested: "50.00" } }),
+    ctx,
+  );
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /R2, R5/);
+  assert.match(answer.summary, /teamchat_request_approval/);
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.channel, "teamchat");
+  assert.equal(writes.length, 0, "nothing is issued before the approval is decided");
+});
+
+test("R5: a credit delivery goes through teamchat approval first, and team chat is only for internal posts", () => {
+  assert.equal(routeFor("refund"), "teamchat", "refunds are approved in teamchat");
+  assert.equal(routeFor("credit"), "teamchat", "credits are approved in teamchat");
+  assert.equal(routeFor("order_status"), "helpdesk");
+  assert.equal(routeFor("change_order"), "teamchat");
+  assert.equal(requestType(delivery("deliver", { payload: { request_type: "credit" } })), "credit");
+  assert.equal(requestType(delivery("order_status", { payload: { request_type: "credit" } })), "order_status");
+});
+
+test("R5: a credit request is asked for approval in teamchat with an integer amount", async () => {
+  const { ctx, approvals, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R5-credit" });
+  const answer = await product.handle(
+    delivery("credit", { request_id: "req-r5-credit", payload: { payment_id: "P-6", paid_cents: 2000, requested_cents: 800 } }),
+    ctx,
+  );
+  assert.equal(answer.status, "deferred");
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.amountCents, 800);
+  assert.equal(approvals[0]?.channel, "teamchat");
+  assert.equal(writes.length, 0);
+});
+
+test("R5: a change_order's internal note is the only team chat write, and it is a stable part", async () => {
+  const { ctx, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R5-change" });
+  await product.handle(delivery("change_order", { request_id: "req-r5-change" }), ctx);
+  assert.deepEqual(writes.map((w) => [w.tool, w.part]), [["teamchat_post", "hold-old-delivery"]]);
+});
+
+// ---- R6: money format (DEFAULT) ------------------------------------------------------------------
+
+test("R6: a decimal amount is converted to its integer count of minor units; it is never sent as a decimal", () => {
+  assert.equal(toMinorUnits("12.50"), 1250);
+  assert.equal(toMinorUnits(12.5), 1250);
+  assert.equal(toMinorUnits("0.05"), 5);
+  assert.equal(toMinorUnits("7"), 700);
+  assert.equal(toMinorUnits("19.9"), 1990);
+  assert.equal(toMinorUnits(0.1 + 0.2), undefined, "a float sum with more than two decimals is refused, not rounded");
+  assert.equal(Number.isInteger(toMinorUnits("12.50")), true);
+});
+
+test("R6: amounts that cannot be exact minor units are refused, never rounded or sent", () => {
+  assert.equal(toMinorUnits("12.505"), undefined);
+  assert.equal(toMinorUnits("-1.00"), undefined);
+  assert.equal(toMinorUnits("1e3"), undefined);
+  assert.equal(toMinorUnits("12,50"), undefined);
+  assert.equal(toMinorUnits(Number.NaN), undefined);
+  assert.equal(toMinorUnits(Number.POSITIVE_INFINITY), undefined);
+  assert.equal(toMinorUnits(null), undefined);
+  assert.equal(toMinorUnits(""), undefined);
+});
+
+test("R6: minorField takes _cents as integer minor units and a major amount as a decimal", () => {
+  assert.equal(minorField({ paid_cents: 1250 }, "paid"), 1250);
+  assert.equal(minorField({ paid_cents: 12.5 }, "paid"), undefined, "a decimal in a _cents field is refused");
+  assert.equal(minorField({ paid: "12.50" }, "paid"), 1250);
+  assert.equal(minorField({}, "paid"), undefined);
+});
+
+test("R6: a refund with decimal amounts asks for approval of the integer minor-unit amount", async () => {
+  const { ctx, approvals, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R6-1" });
+  await product.handle(delivery("refund", { request_id: "req-r6-1", payload: { payment_id: "P-7", paid: "12.50", requested: 20 } }), ctx);
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.amountCents, 1250, "the paid 12.50 is 1250 minor units; the requested 20 is 2000, capped to the paid");
+  assert.equal(approvals[0]?.data.requestedCents, 2000);
+  assert.equal(approvals[0]?.data.paidCents, 1250);
+  assert.equal(Number.isInteger(approvals[0]?.amountCents), true);
+  assert.equal(writes.length, 0);
+});
+
+test("R6: a refund with a decimal request that is not exact minor units is rejected before any approval", async () => {
+  const { ctx, approvals, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R6-2" });
+  const answer = await product.handle(delivery("refund", { request_id: "req-r6-2", payload: { payment_id: "P-8", paid: "12.50", requested: "3.505" } }), ctx);
+  assert.equal(answer.status, "rejected");
+  assert.match(answer.summary, /R6/);
+  assert.equal(approvals.length, 0);
+  assert.equal(writes.length, 0);
+});
+
+test("R6: a request giving requested_cents as a decimal is rejected before any approval", async () => {
+  const { ctx, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R6-3" });
+  const answer = await product.handle(delivery("credit", { request_id: "req-r6-3", payload: { payment_id: "P-8", paid_cents: 1250, requested_cents: 12.5 } }), ctx);
+  assert.equal(answer.status, "rejected");
+  assert.match(answer.summary, /R6/);
+  assert.equal(approvals.length, 0);
+});
+
+// ---- R7: policy page versus stated answer (DEFAULT) ----------------------------------------------
+
+test("R7: with no policy page, nothing can be checked and no conflict is raised", () => {
+  const none = followPolicy(undefined, undefined);
+  assert.equal(none.basis, "none");
+  assert.equal(none.conflict, false);
+  const stated = followPolicy("  ", "Refunds take 5 days.");
+  assert.equal(stated.basis, "stated");
+  assert.equal(stated.conflict, false);
+});
+
+test("R7: a policy page and a stated answer that agree (ignoring case and spacing) are not a conflict", () => {
+  const check = followPolicy("Refunds take 5 days.", "  refunds  take 5 DAYS. ");
+  assert.equal(check.basis, "policy");
+  assert.equal(check.conflict, false);
+});
+
+test("R7: a policy page and a stated answer that disagree: the policy page is followed and the conflict is flagged", () => {
+  const check = followPolicy("Refunds take 5 days.", "Refunds take 2 days.");
+  assert.equal(check.basis, "policy");
+  assert.equal(check.conflict, true);
+  assert.equal(check.policy, "Refunds take 5 days.");
+  assert.equal(check.stated, "Refunds take 2 days.");
+});
+
+test("R7: a conflict goes to team chat for a person, under a stable part, and the answer is deferred", async () => {
+  const { ctx, writes, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R7-1" });
+  const answer = await product.handle(
+    delivery("order_status", { request_id: "req-r7-1", payload: { policy_page: "Refunds take 5 days.", stated_answer: "Refunds take 2 days." } }),
+    ctx,
+  );
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /R7/);
+  assert.match(answer.summary, /policy page is followed/);
+  assert.match(answer.summary, /helpdesk/);
+  assert.deepEqual(writes.map((w) => [w.tool, w.part]), [["teamchat_post", "policy-conflict"]]);
+  assert.match(String(writes[0]?.args.message), /Refunds take 5 days\./);
+  assert.equal(approvals.length, 0);
+});
+
+test("R7: with a policy page that agrees, the answer is handled and the summary says so", async () => {
+  const { ctx, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R7-2" });
+  const answer = await product.handle(
+    delivery("order_status", { request_id: "req-r7-2", payload: { policy_page: "Refunds take 5 days.", stated_answer: "refunds take 5 days." } }),
+    ctx,
+  );
+  assert.match(answer.summary, /R7: policy page and stated answer agree/);
+  assert.equal(writes.length, 0);
+});
+
+test("R7: with no policy page supplied, the summary says no conflict can be checked", async () => {
+  const { ctx } = fakeCtx(ALL_TOOLS, { subject: "ticket:R7-3" });
+  const answer = await product.handle(delivery("order_status", { request_id: "req-r7-3" }), ctx);
+  assert.match(answer.summary, /R7: no policy page was supplied/);
 });
