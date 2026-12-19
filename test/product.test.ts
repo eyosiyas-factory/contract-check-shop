@@ -1,7 +1,7 @@
 // Tests for the Contract check shop's rules (mold/mold.md) in src/product.ts, with a fake work context.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deliveredFrom, parseIntent, planRequest, product, standingFrom } from "../src/product.ts";
+import { decimalCents, deliveredFrom, mergedInto, parseIntent, planRequest, product, standingFrom } from "../src/product.ts";
 import type { AppEvent, Delivery, DecidedApproval, WorkContext, WorldTool } from "../runtime/index.ts";
 
 const SCHEMAS: Record<string, string[]> = {
@@ -555,4 +555,55 @@ test("R5–R8 together: a credit path touches no teamchat_post, helpdesk_set_sta
   for (const tool of ["teamchat_post", "helpdesk_set_status", "mark_build_complete"]) {
     assert.equal(hasCall(w.log, tool), false, `${tool} is not called`);
   }
+});
+
+// ---- model reads, decimal amounts, merged tickets --------------------------------------------------
+
+test("a decimal amount in the ticket text is refunded in integer cents (R1, minor units)", async () => {
+  const w = fakeWorld({
+    reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 },
+    model: JSON.stringify({ request: "refund", amount_cents: null, amount_text: "25.50" }),
+  });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "handled");
+  assert.equal(w.writes[0]!.tool, "payments_refund");
+  assert.equal(w.writes[0]!.args.amount_cents, 2550);
+  assert.equal(w.approvals.length, 0);
+});
+
+test("decimal amounts convert exactly, and a float amount_cents falls back to the decimal text", () => {
+  assert.equal(decimalCents("25.50"), 2550);
+  assert.equal(decimalCents("$25.5"), 2550);
+  assert.equal(decimalCents("40"), 4000);
+  assert.equal(decimalCents("0.07"), 7);
+  assert.equal(decimalCents("25.505"), undefined, "more than two decimals is refused");
+  assert.equal(decimalCents("0"), undefined);
+  assert.equal(decimalCents("1,000.00"), undefined);
+  assert.deepEqual(parseIntent('{"request":"refund","amount_cents":25.5,"amount_text":"25.50"}'), { request: "refund", amountCents: 2550 });
+  assert.deepEqual(parseIntent('{"request":"refund","amount":"12.00"}'), { request: "refund", amountCents: 1200 });
+});
+
+test("the model's request word is read whatever its case or spacing", () => {
+  assert.deepEqual(parseIntent('{"request":" Refund ","amount_cents":900}'), { request: "refund", amountCents: 900 });
+  assert.deepEqual(parseIntent('{"request":"CREDIT","amount_cents":900}'), { request: "credit", amountCents: 900 });
+});
+
+test("a ticket merged into another gets no reply and no refund", async () => {
+  const merged = { ticket_id: "T-1", body: "Please refund the box", merged_into: "T-9" };
+  const w = fakeWorld({ reads: { helpdesk_get_ticket: merged, payments_get: ORDER_PAID_4000 }, model: says("refund", 2500) });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "handled");
+  assert.equal(w.writes.length, 0, "no refund and no reply");
+  assert.equal(w.approvals.length, 0);
+  assert.match(answer.summary, /merged into T-9/);
+  assert.equal(w.modelCalls.length, 0, "a merged ticket is not even read for an amount");
+});
+
+test("mergedInto reads the merge fields and status, and says nothing for a live ticket", () => {
+  assert.equal(mergedInto({ merged_into: "T-9" }), "T-9");
+  assert.equal(mergedInto({ merged_into_ticket_id: 42 }), "42");
+  assert.equal(mergedInto({ status: "Merged" }), "another ticket");
+  assert.equal(mergedInto({ merged: true }), "another ticket");
+  assert.equal(mergedInto({ status: "open", merged_into: null }), undefined);
+  assert.equal(mergedInto(undefined), undefined);
 });
