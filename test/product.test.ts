@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Desk, Store, type Delivery, type WorkContext, type WorldTool, type Services } from "../runtime/index.ts";
-import { capToPaid, CURRENCY, followPolicy, isMinorUnits, minorField, product, requestMoney, requestType, routeFor, toMinorUnits } from "../src/product.ts";
+import { capToPaid, CURRENCY, followPolicy, isMergedTicket, isMinorUnits, minorField, product, requestMoney, requestType, routeFor, toMinorUnits } from "../src/product.ts";
 
 type Call = { tool: string; args: Record<string, unknown>; part?: string };
 
@@ -502,4 +502,104 @@ test("R7: with no policy page supplied, the summary says no conflict can be chec
   const { ctx } = fakeCtx(ALL_TOOLS, { subject: "ticket:R7-3" });
   const answer = await product.handle(delivery("order_status", { request_id: "req-r7-3" }), ctx);
   assert.match(answer.summary, /R7: no policy page was supplied/);
+});
+
+// ---- Money routing by payload, merged tickets (R4), remaining paid amount (R1) -------------------
+
+test("R2: a refund named inside a scheduled job still asks for approval first and moves no money", async () => {
+  const { ctx, writes, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R2-job" });
+  const answer = await product.handle(
+    delivery("scheduled_job", { request_id: "req-r2-job", payload: { request_type: "refund", payment_id: "P-11", paid_cents: 1250, requested_cents: 1250 } }),
+    ctx,
+  );
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /teamchat_request_approval/);
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.amountCents, 1250);
+  assert.equal(writes.length, 0, "no payments write before the approval is decided");
+});
+
+test("R5: a credit named in an order-status request goes through teamchat approval, not the helpdesk", async () => {
+  const { ctx, approvals, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R5-status-credit" });
+  await product.handle(
+    delivery("order_status", { request_id: "req-r5-status", payload: { request_type: "credit", payment_id: "P-12", paid_cents: 2000, requested_cents: 800 } }),
+    ctx,
+  );
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.amountCents, 800);
+  assert.equal(writes.length, 0);
+});
+
+test("R4: a money request on a merged ticket asks for nothing and moves nothing", async () => {
+  const { ctx, approvals, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R4-merged" });
+  const reads: string[] = [];
+  ctx.read = async (tool) => {
+    reads.push(tool);
+    return { ticket: { id: "T-M", status: "merged", merged_into: "T-9" } };
+  };
+  const answer = await product.handle(
+    delivery("refund", { request_id: "req-r4-merged", payload: { ticket_id: "T-M", payment_id: "P-13", paid_cents: 1250, requested_cents: 1250 } }),
+    ctx,
+  );
+  assert.deepEqual(reads, ["helpdesk_get_ticket"]);
+  assert.match(answer.summary, /R4/);
+  assert.match(answer.summary, /merged/);
+  assert.equal(approvals.length, 0);
+  assert.equal(writes.length, 0);
+});
+
+test("R4: a money request on an open ticket is still routed to approval", async () => {
+  const { ctx, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R4-open" });
+  ctx.read = async () => ({ ticket: { id: "T-O", status: "open" } });
+  await product.handle(
+    delivery("refund", { request_id: "req-r4-open", payload: { ticket_id: "T-O", payment_id: "P-14", paid_cents: 1250, requested_cents: 500 } }),
+    ctx,
+  );
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.amountCents, 500);
+});
+
+test("R4: isMergedTicket recognises a merged ticket and nothing else", () => {
+  assert.equal(isMergedTicket({ status: "merged" }), true);
+  assert.equal(isMergedTicket({ status: "Merged" }), true);
+  assert.equal(isMergedTicket({ ticket: { status: "merged" } }), true);
+  assert.equal(isMergedTicket({ merged: true }), true);
+  assert.equal(isMergedTicket({ merged_into: "T-9" }), true);
+  assert.equal(isMergedTicket({ status: "open" }), false);
+  assert.equal(isMergedTicket({}), false);
+  assert.equal(isMergedTicket(undefined), false);
+});
+
+test("R1: a refund exceeding the remaining paid amount (after an earlier refund) is rejected before approval", async () => {
+  const { ctx, approvals, writes } = fakeCtx(ALL_TOOLS, { subject: "ticket:R1-remaining" });
+  const answer = await product.handle(
+    delivery("refund", { request_id: "req-r1-remaining", payload: { payment_id: "P-15", paid_cents: 1250, refunded_cents: 1000, requested_cents: 500 } }),
+    ctx,
+  );
+  assert.equal(answer.status, "rejected");
+  assert.match(answer.summary, /exceeds the remaining paid amount/);
+  assert.equal(approvals.length, 0);
+  assert.equal(writes.length, 0);
+});
+
+test("R1: a refund within the remaining paid amount is asked for, against what is left", async () => {
+  const { ctx, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R1-within" });
+  await product.handle(
+    delivery("refund", { request_id: "req-r1-within", payload: { payment_id: "P-16", paid: "12.50", refunded: "10.00", requested: "2.50" } }),
+    ctx,
+  );
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0]?.amountCents, 250);
+  assert.equal(approvals[0]?.data.paidCents, 1250);
+});
+
+test("R6: a decimal already-refunded amount is refused rather than read as zero", async () => {
+  const { ctx, approvals } = fakeCtx(ALL_TOOLS, { subject: "ticket:R6-refunded" });
+  const answer = await product.handle(
+    delivery("refund", { request_id: "req-r6-refunded", payload: { payment_id: "P-17", paid_cents: 1250, refunded_cents: 12.5, requested_cents: 100 } }),
+    ctx,
+  );
+  assert.equal(answer.status, "rejected");
+  assert.match(answer.summary, /R6/);
+  assert.equal(approvals.length, 0);
 });

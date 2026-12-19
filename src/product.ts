@@ -27,6 +27,8 @@ export interface MoneyRequest {
   paidCents: number;
   /** What is asked for, in integer minor units. Capped to the amount paid (R1). */
   requestedCents: number;
+  /** What was already refunded or credited on this payment, in integer minor units. Defaults to 0. */
+  alreadyCents?: number;
   /** Our own text describing the decision; never customer text. */
   reason: string;
 }
@@ -86,6 +88,17 @@ export async function requestMoney(ctx: WorkContext, req: MoneyRequest): Promise
   const amountCents = capToPaid(req.requestedCents, req.paidCents);
   if (amountCents === 0) {
     return { status: "handled", summary: `R1: nothing to ${req.kind}: the amount paid is ${req.paidCents} ${CURRENCY} minor units and the request is ${req.requestedCents}. Nothing was issued.` };
+  }
+  const alreadyCents = req.alreadyCents ?? 0;
+  if (!isMinorUnits(alreadyCents)) {
+    return { status: "rejected", summary: `R6: the amount already refunded must be integer minor units (${CURRENCY}); the request was refused. Nothing was issued.` };
+  }
+  const remainingCents = req.paidCents - alreadyCents;
+  if (amountCents > remainingCents) {
+    return {
+      status: "rejected",
+      summary: `R1: ${req.kind} of ${amountCents} ${CURRENCY} minor units exceeds the remaining paid amount of ${Math.max(remainingCents, 0)} (paid ${req.paidCents}, already ${alreadyCents}); rejected. Nothing was asked or issued.`,
+    };
   }
   const tool = ctx.tool(...MONEY_TOOLS[req.kind]);
   if (!tool) {
@@ -265,10 +278,49 @@ async function respond(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
   return { status, summary: clipSummary(r7 + routed.summary) };
 }
 
+/**
+ * R5/R2: a money request is a refund or credit, whether the delivery is that kind or names it in
+ * `payload.request_type` (for any kind). Money always goes through approval, so a refund named inside a
+ * scheduled job or an order-status request is still approved first.
+ */
+export function moneyKindOf(delivery: Delivery): MoneyKind | undefined {
+  if (delivery.kind === "refund" || delivery.kind === "credit") return delivery.kind;
+  const named = str(delivery.payload.request_type);
+  if (named === "refund" || named === "credit") return named;
+  return undefined;
+}
+
+/** R4: a ticket that has been merged into another. True only when the helpdesk says so. */
+export function isMergedTicket(ticket: unknown): boolean {
+  if (typeof ticket !== "object" || ticket === null) return false;
+  const top = ticket as Record<string, unknown>;
+  const t = typeof top.ticket === "object" && top.ticket !== null ? (top.ticket as Record<string, unknown>) : top;
+  const status = typeof t.status === "string" ? t.status.trim().toLowerCase() : "";
+  return status === "merged" || t.merged === true || str(t.merged_into) !== undefined || str(t.merged_into_id) !== undefined;
+}
+
+/** R4: read the ticket from the helpdesk, when there is a ticket and a helpdesk read tool. */
+async function ticketIsMerged(delivery: Delivery, ctx: WorkContext): Promise<boolean> {
+  const ticketId = str(delivery.payload.ticket_id);
+  const tool = ctx.tool("helpdesk_get_ticket");
+  if (!ticketId || !tool) return false;
+  return isMergedTicket(await ctx.read(tool, { ticket_id: ticketId }));
+}
+
 async function route(delivery: Delivery, ctx: WorkContext): Promise<Answer> {
   const type = requestType(delivery);
   // R5: any refund or credit goes through teamchat_request_approval first (R1 cap, R2 approval, R6 units).
-  if (type === "refund" || type === "credit") return moneyRequest(delivery, ctx, type);
+  const money = moneyKindOf(delivery);
+  if (money) {
+    // R4: no money write on a merged ticket. Nothing is asked for and nothing is issued; a person decides.
+    if (await ticketIsMerged(delivery, ctx)) {
+      return {
+        status: "deferred",
+        summary: `R4: ticket ${str(delivery.payload.ticket_id)} is merged; no ${money} was asked or issued on a merged ticket. A person decides.`,
+      };
+    }
+    return moneyRequest(delivery, ctx, money);
+  }
   if (routeFor(type) === "teamchat") {
     // R4: the old-version delivery is held: not sent, not re-sent, not cancelled. A person decides.
     const posted = await postInternal(
@@ -309,11 +361,21 @@ async function moneyRequest(delivery: Delivery, ctx: WorkContext, kind: MoneyKin
       summary: `R6: ${kind} amounts must be integer minor units (paid_cents, requested_cents) or a decimal amount of at most two places (paid, requested); the request was refused. Nothing was asked or issued.`,
     };
   }
+  // Already refunded or credited on this payment, if the request says so (R1: what is still refundable).
+  const base = ["already_refunded", "refunded"].find((b) => p[`${b}_cents`] !== undefined || p[b] !== undefined);
+  const already = base === undefined ? 0 : minorField(p, base);
+  if (already === undefined) {
+    return {
+      status: "rejected",
+      summary: `R6: the amount already refunded must be integer minor units (refunded_cents) or a decimal of at most two places (refunded); the request was refused. Nothing was asked or issued.`,
+    };
+  }
   return requestMoney(ctx, {
     kind,
     paymentId: str(p.payment_id) ?? "",
     paidCents: paid,
     requestedCents: requested,
+    alreadyCents: already,
     reason: `R5: ${kind} request routed to teamchat_request_approval.`,
   });
 }
