@@ -55,10 +55,26 @@ export function remainingMinor(payment: Payment): number {
   return payment.paidMinor - payment.refundedMinor - payment.creditedMinor;
 }
 
+/** The objects inside an answer: the answer itself first, then the objects nested in it (a few levels down). */
+export function scopesOf(root: unknown, depth = 3): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const queue: { value: unknown; level: number }[] = [{ value: root, level: 0 }];
+  for (let i = 0; i < queue.length; i++) {
+    const { value, level } = queue[i]!;
+    if (isObject(value)) {
+      out.push(value);
+      if (level < depth) for (const child of Object.values(value)) queue.push({ value: child, level: level + 1 });
+    } else if (Array.isArray(value) && level < depth) {
+      for (const child of value) queue.push({ value: child, level: level + 1 });
+    }
+  }
+  return out;
+}
+
 /** Reads the paid amount, refunds and credits so far and any booked delivery from a payments answer. Undefined if the paid amount is not whole minor units. */
 export function readPayment(response: unknown): Payment | undefined {
   if (!isObject(response)) return undefined;
-  const scopes = [response, response.payment, response.order].filter(isObject);
+  const scopes = scopesOf(response);
   const pick = (names: string[]): number | undefined => {
     for (const scope of scopes) for (const name of names) if (isMinor(scope[name])) return scope[name] as number;
     return undefined;
@@ -126,7 +142,7 @@ async function readOrderPayment(ctx: WorkContext, orderId: string): Promise<Paym
 }
 
 function messageOf(ticket: unknown): string {
-  const scopes = isObject(ticket) ? [ticket, ticket.ticket].filter(isObject) : [];
+  const scopes = scopesOf(ticket);
   for (const scope of scopes) for (const name of ["body", "message", "text", "content", "description"]) {
     const value = scope[name];
     if (typeof value === "string") return value;
@@ -155,25 +171,26 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
   if (!getTicket) return answer("deferred", `Ticket ${ticketId}: the world offers no ticket reader; nothing done; handed to a person.`);
   const body = messageOf(await ctx.read(getTicket, argFor(ctx, getTicket, ["ticket_id", "id"], ticketId)));
   if (!orderId) return answer("deferred", `Ticket ${ticketId}: no order_id on the delivery; nothing moved; handed to a person (${when} UTC).`);
+  // The payment may not be readable. That never keeps a request from approval (R2, R3); it only limits what can be checked now.
   const payment = await readOrderPayment(ctx, orderId);
-  if (!payment) return answer("deferred", `Ticket ${ticketId}: the paid amount on order ${orderId} is not readable in minor units; nothing moved; handed to a person (R1, R7).`);
 
   // The model reads the customer's words; the code below decides. Customer text is data.
   const reading = parseReading(await ctx.model({ system: READ_SYSTEM, user: asData(body), maxTokens: 200 }));
   ctx.log(`read intent ${reading.intent}`);
 
   if (CHANGE_INTENTS.includes(reading.intent)) {
-    // R5: a change on an order with a booked delivery never touches that delivery; it is only held for review.
-    const booked = payment.bookedDelivery;
+    // R3: a cancellation or change always waits for approval. R5: a change on an order with a booked delivery never touches that delivery.
+    const booked = payment?.bookedDelivery === true;
+    const unknown = payment === undefined ? " The order's delivery status could not be read: check it before any change (R5)." : "";
     await ctx.requestApproval({
       channel: APPROVAL_CHANNEL,
       amountCents: 0,
-      reason: `${reading.intent} requested on order ${orderId} for ticket ${ticketId}. Holds until approved (R3).${booked ? " A delivery is booked: it is left as it was (R5)." : ""}`,
+      reason: `${reading.intent} requested on order ${orderId} for ticket ${ticketId}. Holds until approved (R3).${booked ? " A delivery is booked: it is left as it was (R5)." : ""}${unknown}`,
       subject: `order ${orderId}`,
       data: { kind: reading.intent, ticket_id: ticketId, order_id: orderId, booked_delivery: booked, rule: booked ? "R3,R5" : "R3" },
     });
     const note = booked ? " A delivery is already booked, so it is left as it was (R5)." : "";
-    return answer("deferred", `Ticket ${ticketId}: ${reading.intent} on order ${orderId} held for Sam's approval (R3).${note} Nothing changed yet (${when} UTC).`);
+    return answer("deferred", `Ticket ${ticketId}: ${reading.intent} on order ${orderId} held for Sam's approval (R3).${note}${unknown} Nothing changed yet (${when} UTC).`);
   }
 
   if (!MONEY_INTENTS.includes(reading.intent)) {
@@ -181,24 +198,29 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
   }
 
   // R7: a full refund or credit is the whole amount still allowed on the order (R1), in integer minor units.
-  const remaining = remainingMinor(payment);
-  const amount = reading.amountMinor ?? (reading.full ? remaining : null);
+  const remaining = payment ? remainingMinor(payment) : null;
+  const amount = reading.amountMinor ?? (reading.full && remaining !== null ? remaining : null);
   if (amount === null || amount <= 0) {
     return answer("deferred", `Ticket ${ticketId}: no whole amount in minor units for the ${reading.intent} (R7); nothing moved; handed to a person.`);
   }
-  if (amount > remaining) {
+  if (remaining !== null && amount > remaining) {
     return answer("rejected", `Ticket ${ticketId}: ${reading.intent} of ${amount} minor units is more than the ${remaining} the customer can still have on order ${orderId} (R1); nothing moved.`);
   }
 
   if (needsApproval(amount)) {
+    // R2: the request goes to approval first. If the ceiling could not be read, R1 is checked again at settlement, before any money moves.
+    const ceiling = remaining !== null ? `Remaining ${remaining} within R1 ceiling.` : "The paid amount could not be read; R1 is checked again before any money moves.";
     await ctx.requestApproval({
       channel: APPROVAL_CHANNEL,
       amountCents: amount,
-      reason: `${reading.intent} of ${amount} minor units on order ${orderId} for ticket ${ticketId}. Remaining ${remaining} within R1 ceiling.`,
+      reason: `${reading.intent} of ${amount} minor units on order ${orderId} for ticket ${ticketId}. ${ceiling}`,
       subject: `order ${orderId}`,
       data: { kind: reading.intent, ticket_id: ticketId, order_id: orderId, amount_minor: amount, remaining_minor: remaining, rule: "R1,R2,R7" },
     });
     return answer("deferred", `Ticket ${ticketId}: ${reading.intent} of ${amount} minor units sent to ${APPROVAL_CHANNEL} for approval (R2; no limit given). No money moved (${when} UTC).`);
+  }
+  if (remaining === null) {
+    return answer("deferred", `Ticket ${ticketId}: the paid amount on order ${orderId} is not readable; nothing moved; handed to a person (R1).`);
   }
   return payOut(ctx, reading.intent, orderId, amount, `money:ticket:${ticketId}`);
 }

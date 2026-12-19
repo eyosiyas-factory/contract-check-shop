@@ -427,3 +427,49 @@ test("R7: a negative refund from the model is never moved (handed to a person)",
 test("R7: an amount given as a decimal string is not read as money", () => {
   assert.deepEqual(parseReading(json({ intent: "refund", amount_minor: "12.50" })), { intent: "refund", amountMinor: null, full: false });
 });
+
+test("R3: a cancellation waits for approval even when the order's payment cannot be read", async () => {
+  const f = fakeCtx({ reading: { intent: "cancel", amount_minor: null }, payment: { order_id: "O-1" } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(f.approvals.length, 1, "approval is requested");
+  assert.equal(f.approvals[0]?.data.kind, "cancel");
+  assert.equal(f.writes.length, 0);
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /R3/);
+});
+
+test("R2: a refund waits for approval even when the paid amount cannot be read; R1 is checked before money moves", async () => {
+  const f = fakeCtx({ reading: { intent: "refund", amount_minor: 1000 }, payment: { order_id: "O-1" } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(f.approvals.length, 1);
+  assert.equal(f.approvals[0]?.amountCents, 1000);
+  assert.equal(f.approvals[0]?.data.remaining_minor, null);
+  assert.equal(f.writes.length, 0, "no money before approval");
+  assert.equal(answer.status, "deferred");
+});
+
+test("R7: a full refund with an unreadable paid amount has no whole amount, so no approval is asked", async () => {
+  const f = fakeCtx({ reading: { intent: "refund", amount_minor: null, full: true }, payment: { order_id: "O-1" } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(f.approvals.length, 0);
+  assert.equal(f.writes.length, 0);
+  assert.equal(answer.status, "deferred");
+});
+
+test("R1: an approved refund on an order whose paid amount is unreadable is handed to a person, not paid", async () => {
+  const f = fakeCtx({ payment: { order_id: "O-1" } });
+  const answer = await product.approvalDecided(decided({ data: { kind: "refund", order_id: "O-1", amount_minor: 1000 } }), f.ctx);
+  assert.equal(f.writes.length, 0);
+  assert.equal(answer.status, "deferred");
+});
+
+test("R1: the paid amount is read from a nested payments answer", () => {
+  assert.deepEqual(readPayment({ order: { id: "O-1", payment: { paid_minor: 2500, refunded_minor: 500 } } }), { paidMinor: 2500, refundedMinor: 500, creditedMinor: 0, bookedDelivery: false });
+  assert.equal(readPayment({ data: { order: { payment: { amount_paid_cents: 1800 } } } })?.paidMinor, 1800);
+});
+
+test("the customer's message is read from a nested ticket field", async () => {
+  const f = fakeCtx({ ticket: { ticket: { id: "T-1", messages: [{ body: "Please refund me" }] } }, reading: { intent: "other", amount_minor: null } });
+  await product.handle(ticket(), f.ctx);
+  assert.match(f.prompts[0]?.user ?? "", /Please refund me/);
+});
