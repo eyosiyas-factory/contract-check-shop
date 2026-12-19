@@ -67,6 +67,8 @@ export function readPayment(response: unknown): Payment | undefined {
   if (paid === undefined) return undefined;
   const refunded = pick(["refunded_minor", "amount_refunded_minor", "refunded_cents", "amount_refunded_cents"]) ?? 0;
   const credited = pick(["credited_minor", "amount_credited_minor", "credited_cents", "amount_credited_cents"]) ?? 0;
+  // R7: a ledger amount below zero is not a true reading; hand it to a person rather than widen the ceiling.
+  if (paid < 0 || refunded < 0 || credited < 0) return undefined;
   const bookedDelivery = scopes.some((s) => s.delivery_booked === true || s.booked_delivery === true || s.delivery_status === "booked");
   return { paidMinor: paid, refundedMinor: refunded, creditedMinor: credited, bookedDelivery };
 }
@@ -157,15 +159,17 @@ async function handleTicket(delivery: Delivery, ctx: WorkContext): Promise<Answe
   ctx.log(`read intent ${reading.intent}`);
 
   if (CHANGE_INTENTS.includes(reading.intent)) {
+    // R5: a change on an order with a booked delivery never touches that delivery; it is only held for review.
+    const booked = payment.bookedDelivery;
     await ctx.requestApproval({
       channel: APPROVAL_CHANNEL,
       amountCents: 0,
-      reason: `${reading.intent} requested on order ${orderId} for ticket ${ticketId}. Holds until approved (R3).`,
+      reason: `${reading.intent} requested on order ${orderId} for ticket ${ticketId}. Holds until approved (R3).${booked ? " A delivery is booked: it is left as it was (R5)." : ""}`,
       subject: `order ${orderId}`,
-      data: { kind: reading.intent, ticket_id: ticketId, order_id: orderId, rule: "R3" },
+      data: { kind: reading.intent, ticket_id: ticketId, order_id: orderId, booked_delivery: booked, rule: booked ? "R3,R5" : "R3" },
     });
-    const booked = payment.bookedDelivery ? " A delivery is already booked, so it is left as it was (R5)." : "";
-    return answer("deferred", `Ticket ${ticketId}: ${reading.intent} on order ${orderId} held for Sam's approval (R3).${booked} Nothing changed yet (${when} UTC).`);
+    const note = booked ? " A delivery is already booked, so it is left as it was (R5)." : "";
+    return answer("deferred", `Ticket ${ticketId}: ${reading.intent} on order ${orderId} held for Sam's approval (R3).${note} Nothing changed yet (${when} UTC).`);
   }
 
   if (!MONEY_INTENTS.includes(reading.intent)) {
@@ -216,8 +220,10 @@ export const product: Product = {
     const by = approval.by ?? "a person";
 
     if (CHANGE_INTENTS.includes(kind)) {
-      if (approval.decision !== "approved") return answer("handled", `${kind} on order ${orderId} rejected by ${by} (R3); nothing changed.`);
-      return answer("deferred", `${kind} on order ${orderId} approved by ${by} (R3). This product has no tool to make the change, so a person makes it; nothing moved.`);
+      // R5: the booked delivery stays as it was whatever the decision; this product never edits deliveries.
+      const keep = data.booked_delivery === true ? " The booked delivery is left as it was (R5)." : "";
+      if (approval.decision !== "approved") return answer("handled", `${kind} on order ${orderId} rejected by ${by} (R3); nothing changed.${keep}`);
+      return answer("deferred", `${kind} on order ${orderId} approved by ${by} (R3).${keep} This product has no tool to make the change, so a person makes it; nothing moved.`);
     }
     if (!MONEY_INTENTS.includes(kind)) return answer("deferred", `Approval ${approval.approvalId} has no known kind; nothing moved; handed to a person.`);
 

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Desk, Store, type DecidedApproval, type Delivery, type Services, type WorkContext, type WorldTool } from "../runtime/index.ts";
-import { isMinor, needsApproval, parseReading, readPayment, remainingMinor, shopDate, product } from "../src/product.ts";
+import { isMinor, needsApproval, parseReading, readPayment, remainingMinor, shopDate, utcStamp, product } from "../src/product.ts";
 
 const json = (value: Record<string, unknown>): string => JSON.stringify(value);
 
@@ -353,4 +353,58 @@ test("an unknown delivery is handed to a person", async () => {
   const answer = await product.handle({ product_id: "p", request_id: "x", kind: "mystery", virtual_now: "2026-01-05T09:00:00Z", payload: {} }, f.ctx);
   assert.equal(answer.status, "deferred");
   assert.equal(f.writes.length + f.approvals.length, 0);
+});
+
+test("R5: a change on an order with a booked delivery is held for review and the delivery is not touched", async () => {
+  const f = fakeCtx({ reading: { intent: "change", amount_minor: null }, payment: { order_id: "O-1", paid_minor: 2500, delivery_booked: true } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(f.approvals.length, 1);
+  assert.equal(f.approvals[0]?.data.booked_delivery, true);
+  assert.equal(f.approvals[0]?.data.rule, "R3,R5");
+  assert.equal(f.writes.length, 0, "the booked delivery is not changed by the order change");
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /left as it was \(R5\)/);
+});
+
+test("R5: an approved change on a booked order still changes nothing and says the delivery stays as it was", async () => {
+  const f = fakeCtx();
+  const answer = await product.approvalDecided(decided({ amountCents: 0, data: { kind: "change", order_id: "O-1", booked_delivery: true } }), f.ctx);
+  assert.equal(f.writes.length, 0);
+  assert.equal(answer.status, "deferred");
+  assert.match(answer.summary, /R5/);
+});
+
+test("R5: a change with no booked delivery is held for review without the R5 note", async () => {
+  const f = fakeCtx({ reading: { intent: "change", amount_minor: null } });
+  await product.handle(ticket(), f.ctx);
+  assert.equal(f.approvals[0]?.data.booked_delivery, false);
+  assert.equal(f.approvals[0]?.data.rule, "R3");
+});
+
+test("R6: timestamps are stated in UTC, so an offset instant is converted (UTC until Sam names a zone)", () => {
+  assert.equal(utcStamp("2026-01-05T10:00:00+01:00"), "2026-01-05T09:00:00.000Z");
+  assert.equal(utcStamp("2026-01-05T09:00:00Z"), "2026-01-05T09:00:00.000Z");
+  assert.equal(utcStamp("not a time"), "not a time");
+});
+
+test("R6: the same-day order date is the UTC date, not a local one", () => {
+  assert.equal(shopDate("2026-01-05T23:59:00-01:00"), "2026-01-06");
+  assert.equal(shopDate("2026-01-05T00:30:00+02:00"), "2026-01-04");
+});
+
+test("R7: a negative ledger amount on the order is not read, so it cannot widen the ceiling", () => {
+  assert.equal(readPayment({ paid_minor: 2500, refunded_minor: -500 }), undefined);
+  assert.equal(readPayment({ paid_minor: 2500, credited_minor: -1 }), undefined);
+  assert.equal(readPayment({ paid_minor: -2500 }), undefined);
+});
+
+test("R7: a negative refund from the model is never moved (handed to a person)", async () => {
+  const f = fakeCtx({ reading: { intent: "refund", amount_minor: -1000 } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(f.approvals.length + f.writes.length, 0);
+});
+
+test("R7: an amount given as a decimal string is not read as money", () => {
+  assert.deepEqual(parseReading(json({ intent: "refund", amount_minor: "12.50" })), { intent: "refund", amountMinor: null });
 });
