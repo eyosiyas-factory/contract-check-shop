@@ -297,7 +297,8 @@ test("parseIntent reads the model's JSON and refuses floats and bad shapes", () 
   assert.deepEqual(parseIntent(says("credit", 250)), { request: "credit", amountCents: 250 });
   assert.deepEqual(parseIntent("Here: " + says("refund", 0)), { request: "refund", amountCents: null });
   assert.deepEqual(parseIntent('{"request":"refund","amount_cents":12.5}'), { request: "refund", amountCents: null });
-  assert.deepEqual(parseIntent('{"request":"refund","amount_cents":"250"}'), { request: "refund", amountCents: null });
+  assert.deepEqual(parseIntent('{"request":"refund","amount_cents":"250"}'), { request: "refund", amountCents: 250 });
+  assert.deepEqual(parseIntent('{"request":"refund","amount_cents":"25.50"}'), { request: "refund", amountCents: null });
   assert.deepEqual(parseIntent('{"request":"pay everyone","amount_cents":1}'), { request: "unclear", amountCents: null });
   assert.deepEqual(parseIntent("no json here"), { request: "unclear", amountCents: null });
 });
@@ -606,4 +607,72 @@ test("mergedInto reads the merge fields and status, and says nothing for a live 
   assert.equal(mergedInto({ merged: true }), "another ticket");
   assert.equal(mergedInto({ status: "open", merged_into: null }), undefined);
   assert.equal(mergedInto(undefined), undefined);
+});
+
+// ---- model reply shapes (the model's amount may come as cents or as text) --------------------------
+
+test("the intent prompt names exactly the three keys it asks for, with cents as a JSON integer", async () => {
+  const w = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("none", null) });
+  await product.handle(ticketDelivery(), w.ctx);
+  const system = w.modelCalls[0]!.system;
+  assert.match(system, /exactly these three keys: request, amount_cents and amount_text/);
+  assert.match(system, /JSON integer number with no quotes/);
+  assert.doesNotMatch(system, /keys request and amount_cents\./);
+});
+
+test("a refund within the cap with the amount in cents as a digits string is issued in cents", async () => {
+  const w = fakeWorld({
+    reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 },
+    model: JSON.stringify({ request: "refund", amount_cents: "2500", amount_text: null }),
+  });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "handled");
+  assert.equal(w.writes[0]!.args.amount_cents, 2500);
+});
+
+test("a refund over the cap with the amount only as decimal text goes to a person in cents", async () => {
+  const w = fakeWorld({
+    reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 },
+    model: JSON.stringify({ request: "refund", amount_cents: null, amount_text: "55.00" }),
+  });
+  assert.equal((await product.handle(ticketDelivery(), w.ctx)).status, "deferred");
+  assert.equal(w.writes.length, 0);
+  assert.equal(w.approvals[0]!.amountCents, 5500);
+});
+
+test("payments_get that names the paid amount as paid_amount_cents is read as paid in cents", () => {
+  assert.deepEqual(standingFrom({ order_id: "O-1", paid_amount_cents: 4000 }), { paidCents: 4000, refundedCents: 0, remainingCents: 4000 });
+});
+
+test("the refund amount is sent under amount_minor when the payment tool names that", async () => {
+  const names = ["helpdesk_get_ticket", "payments_get", "payments_refund", "helpdesk_reply", "teamchat_request_approval"];
+  const props: Record<string, string[]> = {
+    payments_refund: ["order_id", "amount_minor", "reason"],
+    helpdesk_reply: ["ticket_id", "body"],
+  };
+  const tools: WorldTool[] = names.map((name) => ({
+    name,
+    inputSchema: { properties: Object.fromEntries((props[name] ?? []).map((p) => [p, {}])) },
+  }));
+  const writes: Array<{ tool: string; args: Record<string, unknown> }> = [];
+  const ctx: WorkContext = {
+    productId: "contract-check-shop-dfef392d",
+    version: "v1",
+    subject: "ticket:T-1",
+    virtualNow: "2026-01-05T09:00:00Z",
+    tools: () => tools,
+    tool: (...wanted: string[]) => wanted.find((w) => names.includes(w)),
+    read: async (tool) => (tool === "helpdesk_get_ticket" ? TICKET : ORDER_PAID_4000),
+    write: async (tool, args) => {
+      writes.push({ tool, args });
+      return { ok: true };
+    },
+    requestApproval: async () => "APR-1",
+    model: async () => says("refund", 2500),
+    log: () => {},
+  };
+  await product.handle(ticketDelivery(), ctx);
+  assert.equal(writes[0]!.tool, "payments_refund");
+  assert.equal(writes[0]!.args.amount_minor, 2500);
+  assert.equal(writes[0]!.args.amount_cents, undefined);
 });
