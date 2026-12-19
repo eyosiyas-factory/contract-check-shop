@@ -414,3 +414,145 @@ test("deliveredFrom reads delivery fields from the record or ticket, and says no
 test("parseIntent accepts a change request", () => {
   assert.deepEqual(parseIntent(says("change", null)), { request: "change", amountCents: null });
 });
+
+// ---- R5–R8 -----------------------------------------------------------------------------------------
+
+interface LoggedCall {
+  op: "read" | "write" | "approval";
+  tool: string;
+  args: Record<string, unknown>;
+}
+
+/** A work context that logs reads, writes and approval requests in one list, offering every listed tool. */
+function loggedWorld(opts: { reads?: Record<string, unknown>; model?: string } = {}) {
+  const names = [...Object.keys(SCHEMAS), "mark_build_complete"];
+  const tools: WorldTool[] = names.map((name) => ({
+    name,
+    inputSchema: { properties: Object.fromEntries((SCHEMAS[name] ?? ["release", "idempotency_key"]).map((p) => [p, {}])) },
+  }));
+  const log: LoggedCall[] = [];
+  const approvals: Array<{ channel: string; amountCents: number; reason: string; subject: string; data: Record<string, unknown> }> = [];
+  const ctx: WorkContext = {
+    productId: "contract-check-shop-dfef392d",
+    version: "v1",
+    subject: "ticket:T-1",
+    virtualNow: "2026-01-05T09:00:00Z",
+    tools: () => tools,
+    tool: (...wanted: string[]) => wanted.find((w) => names.includes(w)),
+    read: async (tool, args) => {
+      log.push({ op: "read", tool, args });
+      return opts.reads?.[tool];
+    },
+    write: async (tool, args) => {
+      log.push({ op: "write", tool, args });
+      return { ok: true };
+    },
+    requestApproval: async (request) => {
+      approvals.push(request);
+      log.push({ op: "approval", tool: "teamchat_request_approval", args: { amount: request.amountCents } });
+      return "APR-1";
+    },
+    model: async () => opts.model ?? "",
+    log: () => {},
+  };
+  return { ctx, log, approvals };
+}
+
+const hasCall = (log: LoggedCall[], tool: string) => log.some((c) => c.tool === tool);
+const writesOf = (log: LoggedCall[]) => log.filter((c) => c.op === "write");
+const PAID_R = { order_id: "O-1", amount_paid_cents: 4000, refunded_cents: 0 };
+const TICKET_R = { ticket_id: "T-1", body: "Please refund the box" };
+const REFUND_REQUEST = { kind: "refund", ticket_id: "T-1", order_id: "O-1", requested_cents: 3000 };
+const approvedR = (data: Record<string, unknown>): DecidedApproval => ({
+  approvalId: "APR-1",
+  decision: "approved",
+  by: "sam",
+  amountCents: Number(data.requested_cents ?? 0),
+  data,
+});
+
+test("R5 approver and approval expiry: an approval is acted on only after teamchat_get_approval says it is decided", async () => {
+  const w = loggedWorld({ reads: { teamchat_get_approval: { status: "approved" }, payments_get: PAID_R } });
+  const answer = await product.approvalDecided!(approvedR(REFUND_REQUEST), w.ctx);
+  assert.equal(answer.status, "handled");
+  const statusCheck = w.log.findIndex((c) => c.op === "read" && c.tool === "teamchat_get_approval");
+  const money = w.log.findIndex((c) => c.op === "write" && c.tool === "payments_refund");
+  assert.ok(statusCheck >= 0, "the status is read from teamchat");
+  assert.ok(money > statusCheck, "money moves only after the status check");
+});
+
+test("R5 approver and approval expiry: an approval still pending in teamchat moves nothing, even when the event says approved", async () => {
+  const w = loggedWorld({ reads: { teamchat_get_approval: { status: "pending" }, payments_get: PAID_R } });
+  await assert.rejects(product.approvalDecided!(approvedR(REFUND_REQUEST), w.ctx), /not decided/);
+  assert.equal(writesOf(w.log).length, 0);
+});
+
+test("R5 approver and approval expiry: no approver or expiry is invented in the approval request", async () => {
+  const w = loggedWorld({ model: says("refund", 5000), reads: { helpdesk_get_ticket: TICKET_R, payments_get: PAID_R } });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(w.approvals.length, 1);
+  assert.doesNotMatch(JSON.stringify(w.approvals[0]), /\b(approver|expir\w*|valid\w*|hours|ttl)\b/i, "the mold names no approver and no expiry");
+});
+
+test("R6 post-refund messages: a refund is recorded with helpdesk_reply and no teamchat message is posted", async () => {
+  const w = loggedWorld({ model: says("refund", 1000), reads: { helpdesk_get_ticket: TICKET_R, payments_get: PAID_R } });
+  await product.handle(ticketDelivery(), w.ctx);
+  const reply = w.log.find((c) => c.op === "write" && c.tool === "helpdesk_reply");
+  assert.ok(reply, "the refund is recorded on the ticket");
+  assert.equal(reply.args.ticket_id, "T-1");
+  assert.equal(hasCall(w.log, "teamchat_post"), false, "no teamchat message without a named channel");
+});
+
+test("R6 post-refund messages: an approved refund is recorded on the ticket with helpdesk_reply and no teamchat message", async () => {
+  const w = loggedWorld({ reads: { teamchat_get_approval: { status: "approved" }, payments_get: PAID_R } });
+  await product.approvalDecided!(approvedR(REFUND_REQUEST), w.ctx);
+  assert.equal(w.log.filter((c) => c.op === "write" && c.tool === "helpdesk_reply").length, 1);
+  assert.equal(hasCall(w.log, "teamchat_post"), false);
+});
+
+test("R7 ticket status after refund: a refund does not change the ticket status (no helpdesk_set_status)", async () => {
+  const issued = loggedWorld({ model: says("refund", 1000), reads: { helpdesk_get_ticket: TICKET_R, payments_get: PAID_R } });
+  await product.handle(ticketDelivery(), issued.ctx);
+  assert.equal(hasCall(issued.log, "payments_refund"), true, "the refund was issued");
+  assert.equal(hasCall(issued.log, "helpdesk_set_status"), false);
+
+  const decided = loggedWorld({ reads: { teamchat_get_approval: { status: "approved" }, payments_get: PAID_R } });
+  await product.approvalDecided!(approvedR(REFUND_REQUEST), decided.ctx);
+  assert.equal(hasCall(decided.log, "payments_refund"), true, "the approved refund was issued");
+  assert.equal(hasCall(decided.log, "helpdesk_set_status"), false);
+});
+
+test("R8 release value for build completion: mark_build_complete is never called, even when the world offers it", async () => {
+  const a = loggedWorld({ model: says("refund", 1000), reads: { helpdesk_get_ticket: TICKET_R, payments_get: PAID_R } });
+  await product.handle(ticketDelivery(), a.ctx);
+  const b = loggedWorld({ reads: { teamchat_get_approval: { status: "approved" }, payments_get: PAID_R } });
+  await product.approvalDecided!(approvedR(REFUND_REQUEST), b.ctx);
+  const c = loggedWorld({ reads: { payments_get: PAID_R } });
+  const job: Delivery = {
+    product_id: "contract-check-shop-dfef392d",
+    request_id: "req-job",
+    kind: "schedule.daily_summary",
+    virtual_now: "2026-01-05T09:00:00Z",
+    payload: { job: "daily_summary" },
+  };
+  await product.handle(job, c.ctx);
+  for (const w of [a, b, c]) assert.equal(hasCall(w.log, "mark_build_complete"), false);
+});
+
+test("R8 release value for build completion: an event moves and writes nothing, and no release value is invented", async () => {
+  const w = loggedWorld({ reads: { payments_get: PAID_R } });
+  const event: AppEvent = { type: "refund.settled", data: { refund_id: "RF-1" } };
+  assert.equal((await product.event(event, w.ctx)).status, "handled");
+  assert.equal(writesOf(w.log).length, 0);
+  assert.equal(hasCall(w.log, "mark_build_complete"), false);
+});
+
+test("R5–R8 together: a credit path touches no teamchat_post, helpdesk_set_status or mark_build_complete", async () => {
+  const w = loggedWorld({ model: says("credit", 1500), reads: { helpdesk_get_ticket: TICKET_R, payments_get: PAID_R } });
+  await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(hasCall(w.log, "payments_issue_credit"), true, "the credit was issued");
+  for (const tool of ["teamchat_post", "helpdesk_set_status", "mark_build_complete"]) {
+    assert.equal(hasCall(w.log, tool), false, `${tool} is not called`);
+  }
+});
