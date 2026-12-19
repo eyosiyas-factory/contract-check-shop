@@ -1,7 +1,7 @@
 // Tests for the Contract check shop's rules (mold/mold.md) in src/product.ts, with a fake work context.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseIntent, planRequest, product, standingFrom } from "../src/product.ts";
+import { deliveredFrom, parseIntent, planRequest, product, standingFrom } from "../src/product.ts";
 import type { AppEvent, Delivery, DecidedApproval, WorkContext, WorldTool } from "../runtime/index.ts";
 
 const SCHEMAS: Record<string, string[]> = {
@@ -310,4 +310,107 @@ test("standingFrom sums payments in cents and refuses unreadable amounts", () =>
   assert.equal(standingFrom({ order_id: "O-1" }), undefined);
   assert.equal(standingFrom({ amount_paid_cents: 1000, refunded_cents: 1.5 }), undefined);
   assert.equal(standingFrom(undefined), undefined);
+});
+
+// ---- R1-R4, named tests ----------------------------------------------------------------------------
+
+test("R1 refund amount cap: paid $40 (4000 cents), asked $55 (5500): never refunds 5500, and an approved refund is capped at 4000", async () => {
+  const asked = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("refund", 5500) });
+  assert.equal((await product.handle(ticketDelivery(), asked.ctx)).status, "deferred");
+  assert.equal(asked.writes.length, 0, "no refund of 5500 is issued");
+  assert.equal(asked.approvals[0]!.amountCents, 5500, "the 5500 ask goes to a person, not to the payment tool");
+
+  const decided = fakeWorld({ reads: { teamchat_get_approval: { status: "approved" }, payments_get: ORDER_PAID_4000 } });
+  await product.approvalDecided!(approvalFor(refundRequest), decided.ctx);
+  const refund = decided.writes.find((x) => x.tool === "payments_refund");
+  assert.equal(refund?.args.amount_cents, 4000, "at most the 4000 paid");
+  assert.equal(decided.writes.some((x) => x.args.amount_cents === 5500), false);
+});
+
+test("R2 idempotent requests: the same request makes the same writes under the same stable parts", async () => {
+  const first = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("refund", 1000) });
+  const second = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("refund", 1000) });
+  await product.handle(ticketDelivery(), first.ctx);
+  await product.handle(ticketDelivery(), second.ctx);
+  assert.deepEqual(
+    first.writes.map((x) => [x.tool, x.part]),
+    second.writes.map((x) => [x.tool, x.part]),
+  );
+  for (const w of first.writes) assert.ok(w.part && w.part.length > 0, "every write has a stable part");
+});
+
+test("R2 idempotent requests: every write the product makes is to a mutating tool the mold lists", async () => {
+  const listed = ["helpdesk_reply", "helpdesk_merge", "helpdesk_set_status", "payments_refund", "payments_issue_credit", "teamchat_post", "teamchat_request_approval"];
+  const w = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("credit", 500) });
+  await product.handle(ticketDelivery(), w.ctx);
+  assert.ok(w.writes.length > 0);
+  for (const x of w.writes) assert.ok(listed.includes(x.tool), `${x.tool} is a listed mutating tool`);
+});
+
+test("R3 escalation to a person: a credit the cap cannot settle is sent for approval and not issued", async () => {
+  const w = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("credit", 4500) });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(w.writes.length, 0, "not issued");
+  assert.equal(w.approvals.length, 1);
+  assert.equal(w.approvals[0]!.data.kind, "credit");
+  assert.match(answer.summary, /R3/);
+});
+
+test("R4 changes to delivered orders: a change on a delivered order goes to a person and nothing is changed", async () => {
+  const w = fakeWorld({
+    reads: { helpdesk_get_ticket: TICKET, payments_get: { ...ORDER_PAID_4000, delivered: true } },
+    model: says("change", null),
+  });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(w.writes.length, 0, "the app makes no change and moves no money");
+  assert.equal(w.approvals.length, 1);
+  assert.equal(w.approvals[0]!.amountCents, 0);
+  assert.equal(w.approvals[0]!.data.kind, "change");
+  assert.match(answer.summary, /R4/);
+});
+
+test("R4 changes to delivered orders: a delivered_at date counts as delivered; an unknown status is treated as delivered", async () => {
+  const byDate = fakeWorld({
+    reads: { helpdesk_get_ticket: TICKET, payments_get: { ...ORDER_PAID_4000, delivered_at: "2026-01-02T10:00:00Z" } },
+    model: says("change", null),
+  });
+  assert.equal((await product.handle(ticketDelivery(), byDate.ctx)).status, "deferred");
+  assert.equal(byDate.writes.length, 0);
+
+  const unknown = fakeWorld({ reads: { helpdesk_get_ticket: TICKET, payments_get: ORDER_PAID_4000 }, model: says("change", null) });
+  assert.equal((await product.handle(ticketDelivery(), unknown.ctx)).status, "deferred");
+  assert.equal(unknown.approvals[0]!.data.kind, "change");
+});
+
+test("R4 changes to delivered orders: a change on an order not yet delivered is not sent and nothing is done", async () => {
+  const w = fakeWorld({
+    reads: { helpdesk_get_ticket: TICKET, payments_get: { ...ORDER_PAID_4000, delivered: false } },
+    model: says("change", null),
+  });
+  const answer = await product.handle(ticketDelivery(), w.ctx);
+  assert.equal(answer.status, "handled");
+  assert.equal(w.writes.length, 0);
+  assert.equal(w.approvals.length, 0);
+});
+
+test("R4: an approved change is acknowledged in approvalDecided and makes no change or money move", async () => {
+  const w = fakeWorld({ reads: { teamchat_get_approval: { status: "approved" }, payments_get: ORDER_PAID_4000 } });
+  const answer = await product.approvalDecided!(approvalFor({ kind: "change", ticket_id: "T-1", order_id: "O-1", requested_cents: 0 }), w.ctx);
+  assert.equal(answer.status, "handled");
+  assert.equal(w.writes.length, 0);
+  assert.match(answer.summary, /R4/);
+});
+
+test("deliveredFrom reads delivery fields from the record or ticket, and says nothing when no field does", () => {
+  assert.equal(deliveredFrom({ delivered: true }), true);
+  assert.equal(deliveredFrom({ status: "Delivered" }), true);
+  assert.equal(deliveredFrom({ fulfillment_status: "shipped" }), false);
+  assert.equal(deliveredFrom({ amount_paid_cents: 1 }), undefined);
+  assert.equal(deliveredFrom({ amount_paid_cents: 1 }, { delivered: true }), true);
+});
+
+test("parseIntent accepts a change request", () => {
+  assert.deepEqual(parseIntent(says("change", null)), { request: "change", amountCents: null });
 });

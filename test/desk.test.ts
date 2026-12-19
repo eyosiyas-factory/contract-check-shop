@@ -18,7 +18,7 @@ const TOOLS: WorldTool[] = Object.entries(PROPS).map(([name, props]) => ({
   inputSchema: { properties: Object.fromEntries(props.map((p) => [p, {}])) },
 }));
 
-function setup() {
+function setup(order: Record<string, unknown> = {}) {
   const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
   let intent = { request: "none", amount_cents: null as number | null };
   const services: Services = {
@@ -26,7 +26,7 @@ function setup() {
     call: async (tool, args) => {
       calls.push({ tool, args });
       if (tool === "helpdesk_get_ticket") return { ticket_id: args.ticket_id, body: "customer text" };
-      if (tool === "payments_get") return { order_id: args.order_id, amount_paid_cents: 4000, refunded_cents: 0 };
+      if (tool === "payments_get") return { order_id: args.order_id, amount_paid_cents: 4000, refunded_cents: 0, ...order };
       if (tool === "teamchat_request_approval") return { approval_id: "APR-7" };
       if (tool === "teamchat_get_approval") return { status: "approved" };
       return { ok: true };
@@ -84,6 +84,33 @@ test("an over-cap refund is sent for approval, and only the approved, capped amo
   const replay = await s.desk.event({ type: "approval.decided", data: { approval_id: "APR-7", decision: "approved", by: "sam" } });
   assert.equal(replay.status, "handled");
   assert.equal(s.calls.filter((c) => c.tool === "payments_refund").length, 1, "an approval settles once");
+});
+
+test("R2 idempotent requests: the same request id arriving twice is performed once and the repeat is ignored", async () => {
+  const s = setup();
+  s.setIntent("refund", 1500);
+  const first = await s.desk.deliver(delivery("req-same", "T-R2"));
+  const repeat = await s.desk.deliver(delivery("req-same", "T-R2"));
+  assert.equal(first.status, "handled");
+  assert.equal(repeat.status, "handled");
+  assert.match(repeat.summary, /Already answered/);
+  assert.equal(s.calls.filter((c) => c.tool === "payments_refund").length, 1, "one refund");
+  assert.equal(s.calls.filter((c) => c.tool === "helpdesk_reply").length, 1, "one reply");
+  for (const c of s.calls.filter((x) => x.tool === "payments_refund" || x.tool === "helpdesk_reply")) {
+    assert.match(String(c.args.idempotency_key), /^contract-check-shop-dfef392d:k1:ticket:T-R2:/, "a stable key");
+  }
+});
+
+test("R4 changes to delivered orders: a change on a delivered order is sent to a person and nothing is changed", async () => {
+  const s = setup({ delivered: true });
+  s.setIntent("change", null);
+  const answer = await s.desk.deliver(delivery("req-R4", "T-R4"));
+  assert.equal(answer.status, "deferred");
+  assert.equal(s.calls.filter((c) => c.tool === "payments_refund" || c.tool === "payments_issue_credit").length, 0);
+  assert.equal(s.calls.filter((c) => c.tool === "helpdesk_reply").length, 0);
+  const asked = s.calls.find((c) => c.tool === "teamchat_request_approval");
+  assert.equal(asked?.args.amount, 0);
+  assert.match(answer.summary, /R4/);
 });
 
 test("a refund.settled event is handled once and moves nothing", async () => {
