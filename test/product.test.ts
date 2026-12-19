@@ -131,10 +131,29 @@ test("a credit counts against the ceiling already used by refunds on the order (
 });
 
 test("model reading: only a whole-minor amount and a known intent count (R7)", () => {
-  assert.deepEqual(parseReading(json({ intent: "refund", amount_minor: 1000 })), { intent: "refund", amountMinor: 1000 });
-  assert.deepEqual(parseReading("```json\n" + json({ intent: "credit", amount_minor: 12.5 }) + "\n```"), { intent: "credit", amountMinor: null });
-  assert.deepEqual(parseReading(json({ intent: "pay everyone", amount_minor: 5 })), { intent: "other", amountMinor: 5 });
-  assert.deepEqual(parseReading("no json here"), { intent: "other", amountMinor: null });
+  assert.deepEqual(parseReading(json({ intent: "refund", amount_minor: 1000 })), { intent: "refund", amountMinor: 1000, full: false });
+  assert.deepEqual(parseReading("```json\n" + json({ intent: "credit", amount_minor: 12.5 }) + "\n```"), { intent: "credit", amountMinor: null, full: false });
+  assert.deepEqual(parseReading(json({ intent: "pay everyone", amount_minor: 5 })), { intent: "other", amountMinor: 5, full: false });
+  assert.deepEqual(parseReading("no json here"), { intent: "other", amountMinor: null, full: false });
+});
+
+test("a full refund with no figure is the whole amount still allowed, in integer minor units (R7, R1)", async () => {
+  const f = fakeCtx({ reading: { intent: "refund", amount_minor: null, full: true }, payment: { order_id: "O-1", paid_minor: 2500, refunded_minor: 500 } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(answer.status, "deferred");
+  assert.equal(f.approvals.length, 1);
+  assert.equal(f.approvals[0]?.amountCents, 2000);
+  assert.equal(f.approvals[0]?.data.amount_minor, 2000);
+  assert.equal(Number.isSafeInteger(f.approvals[0]?.amountCents), true);
+  assert.equal(f.writes.length, 0, "no money before approval");
+});
+
+test("a full refund with nothing left to refund is not sent (R1)", async () => {
+  const f = fakeCtx({ reading: { intent: "refund", amount_minor: null, full: true }, payment: { order_id: "O-1", paid_minor: 2500, refunded_minor: 2500 } });
+  const answer = await product.handle(ticket(), f.ctx);
+  assert.equal(f.approvals.length, 0);
+  assert.equal(f.writes.length, 0);
+  assert.notEqual(answer.status, "handled");
 });
 
 test("shop dates are decided in UTC (R6): late evening in UTC-5 is the next UTC day", () => {
@@ -406,5 +425,5 @@ test("R7: a negative refund from the model is never moved (handed to a person)",
 });
 
 test("R7: an amount given as a decimal string is not read as money", () => {
-  assert.deepEqual(parseReading(json({ intent: "refund", amount_minor: "12.50" })), { intent: "refund", amountMinor: null });
+  assert.deepEqual(parseReading(json({ intent: "refund", amount_minor: "12.50" })), { intent: "refund", amountMinor: null, full: false });
 });
